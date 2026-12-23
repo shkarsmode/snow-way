@@ -5,3 +5,6 @@ dist
 *.log
 shots
 .claude
+
+.vercel
+.env*
