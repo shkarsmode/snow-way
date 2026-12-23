@@ -137,6 +137,7 @@ export class PlayPage implements Page {
             { label: 'LEVELS', act: (): void => this._shell.open('levels') },
             { label: 'MENU', act: (): void => this._shell.open('title') },
         );
+        if (this._shell.canExit) entries.push({ label: 'EXIT', act: (): void => this._shell.exit() });
 
         return entries;
     }
@@ -257,9 +258,10 @@ export class PlayPage implements Page {
                 dark: white,
             });
         }
-        if (playing) {
+        // The pause has words of its own.
+        if (playing && !this._paused) {
             this._drawWords(s, white);
-            if (touch && !this._paused) this._drawPads(s);
+            if (touch) this._drawPads(s);
         }
         if (this._replay && this._cardT < 0) {
             drawText(s, `EVERY TRY AT ONCE: ${this._replay.tries}`, VIEW_W / 2, 10, INK.text, { align: 'center', shadow: INK.shadow });

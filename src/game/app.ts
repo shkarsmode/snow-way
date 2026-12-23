@@ -19,6 +19,8 @@ import { drawBadge, panel, type Item } from './ui';
 /** Which tune belongs to which world; the title has its own. */
 const TUNES = [0, 1, 2, 4, 5, 6, 7] as const;
 const TITLE_TUNE = 3;
+/** The level after which the story takes a turn. */
+const HALFWAY = 14;
 /** Seconds the circle takes to close, and again to open. */
 const WIPE = 0.3;
 const TOAST = 3;
@@ -44,6 +46,7 @@ export class App implements Shell {
         public readonly input: Input,
         public readonly audio: Audio,
         private readonly _fullscreen: () => void,
+        private readonly _exit?: () => void,
     ) {
         this.save = loadSave(LEVELS.length);
         audio.setSfx(this.save.settings.sfx);
@@ -104,7 +107,7 @@ export class App implements Shell {
 
     public story(kind: 'interlude' | 'finale'): void {
         this._go((): void => {
-            this._level = kind === 'interlude' ? 15 : LEVELS.length - 1;
+            this._level = kind === 'interlude' ? HALFWAY + 1 : LEVELS.length - 1;
             if (kind === 'interlude') this.save.interlude = true;
             this.keep();
             this._page = new StoryPage(this, kind);
@@ -120,8 +123,32 @@ export class App implements Shell {
         storeSave(this.save);
     }
 
+    /** On with the game: the first level that is not cleared yet, or the scene before it. */
+    public resume(): void {
+        const next = this.save.levels.findIndex((l): boolean => !l.done);
+
+        // Whoever stopped at the old ending has not seen what happened after it.
+        if (next === HALFWAY + 1 && !this.save.interlude) this.story('interlude');
+        else this.start(Math.max(0, next));
+    }
+
+    /** Past the title: the first thing on the screen is the circle opening on the hero. */
+    public skipTitle(): void {
+        if (this.save.finished) return;
+        this.resume();
+        if (this._wipe) this._wipe.t = WIPE;
+    }
+
     public fullscreen(): void {
         this._fullscreen();
+    }
+
+    public get canExit(): boolean {
+        return this._exit !== undefined;
+    }
+
+    public exit(): void {
+        this._exit?.();
     }
 
     // ----------------------------------------------------------------------------- the pointer

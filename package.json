@@ -1,7 +1,7 @@
 {
   "name": "snow-way",
   "private": true,
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5317",
@@ -9,10 +9,12 @@
     "preview": "vite preview --host 127.0.0.1 --port 5318",
     "check": "tsc --noEmit",
     "verify": "node scripts/run.mjs scripts/solve.ts",
-    "flow": "node scripts/run.mjs scripts/flow.ts"
+    "flow": "node scripts/run.mjs scripts/flow.ts",
+    "embed": "node scripts/embed.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.25.0",
+    "sharp": "^0.35.6",
     "typescript": "~5.9.3",
     "vite": "^7.1.0"
   }

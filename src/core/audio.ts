@@ -300,6 +300,7 @@ export class Audio {
     public dispose(): void {
         window.clearInterval(this._timer);
         void this._ctx?.close();
+        this._ctx = null;
     }
 
     private _schedule(): void {

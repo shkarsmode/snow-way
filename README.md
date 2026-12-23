@@ -53,3 +53,16 @@ npm run flow                                # the game from the first level to t
 node scripts/run.mjs scripts/map.ts 19      # draws a whole level and the way found through it
 node scripts/run.mjs scripts/screens.ts     # every screen as a picture, without a browser
 ```
+
+## In a page of your own
+
+The game fits into any element, and leaves the page as it was:
+
+```ts
+import { mount } from './snow-way.engine.js';
+
+const game = mount(document.querySelector('#game'), { onExit: () => game.dispose() });
+```
+
+`npm run embed -- <folder>` builds that module with its types, together with the billboard: a wide
+picture in which the hero walks into one trap after another by himself.

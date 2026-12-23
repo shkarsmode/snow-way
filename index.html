@@ -22,18 +22,16 @@
                 overscroll-behavior: none;
             }
             body {
-                display: grid;
-                place-items: center;
                 touch-action: none;
                 -webkit-user-select: none;
                 user-select: none;
                 -webkit-tap-highlight-color: transparent;
             }
-            canvas {
-                display: block;
-                image-rendering: pixelated;
-                image-rendering: crisp-edges;
-                outline: none;
+            #game {
+                position: fixed;
+                inset: 0;
+                height: 100vh;
+                height: 100dvh;
             }
             noscript {
                 color: #f3f0ff;
@@ -42,7 +40,7 @@
         </style>
     </head>
     <body>
-        <canvas id="game" tabindex="0" aria-label="Snow Way, a pixel platformer"></canvas>
+        <div id="game"></div>
         <noscript>Snow Way needs JavaScript.</noscript>
         <script type="module" src="/src/main.ts"></script>
     </body>

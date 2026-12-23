@@ -41,18 +41,18 @@ export class TitlePage implements Page {
     }
 
     private _entries(): Entry[] {
-        const { save } = this._shell;
-        const next = save.levels.findIndex((l): boolean => !l.done);
+        const { save, canExit } = this._shell;
         const started = save.totalDeaths > 0 || save.levels.some((l): boolean => l.done);
-        // Whoever stopped at the old ending has not seen what happened after it.
-        const missed = next === 15 && !save.interlude;
-
-        return [
-            { label: next < 0 ? 'PLAY AGAIN' : started ? 'CONTINUE' : 'PLAY', act: (): void => (missed ? this._shell.story('interlude') : this._shell.start(next < 0 ? 0 : next)) },
+        const entries: Entry[] = [
+            { label: save.finished ? 'PLAY AGAIN' : started ? 'CONTINUE' : 'PLAY', act: (): void => this._shell.resume() },
             { label: 'LEVELS', act: (): void => this._shell.open('levels') },
             { label: 'ACHIEVEMENTS', act: (): void => this._shell.open('badges') },
             { label: 'SETTINGS', act: (): void => this._shell.open('settings') },
         ];
+
+        if (canExit) entries.push({ label: 'EXIT', act: (): void => this._shell.exit() });
+
+        return entries;
     }
 
     public update(dt: number): void {
@@ -63,7 +63,7 @@ export class TitlePage implements Page {
         if (input.take('confirm')) {
             audio.fx('select');
             entries[this._cursor].act();
-        }
+        } else if (input.take('back')) this._shell.exit();
         this._world.step(NO_INPUT);
         this._world.events.length = 0;
         this._scene.update(dt, this._world);
@@ -77,10 +77,13 @@ export class TitlePage implements Page {
         logo.blit(s, Math.round(VIEW_W / 2 - logo.w / 2), Math.round(18 + Math.sin(time * 1.6) * 1.2));
         drawText(s, 'THE MOST ANNOYING WALK IN THE SNOW', VIEW_W / 2, 50, INK.textDim, { align: 'center', shadow: INK.shadow });
 
-        panel(s, VIEW_W / 2 - 44, 62, 88, 47, 0.4);
+        const entries = this._entries();
+        const gap = entries.length > 4 ? 10 : 11;
+
+        panel(s, VIEW_W / 2 - 44, 62, 88, entries.length * gap + 3, 0.4);
         shade(s, 160, VIEW_H, 0.6);
 
-        const items = drawList(s, this._entries(), this._cursor, 66, 11, time, (i: number): void => void (this._cursor = pick(this._shell, this._cursor, i)));
+        const items = drawList(s, entries, this._cursor, 66, gap, time, (i: number): void => void (this._cursor = pick(this._shell, this._cursor, i)));
         const done = save.levels.filter((l): boolean => l.done).length;
 
         drawText(s, `${done}/${LEVELS.length} CLEARED   ${save.totalDeaths} DEATHS`, 6, VIEW_H - 9, INK.textDim, { shadow: INK.shadow, alpha: 0.8 });

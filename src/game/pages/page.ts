@@ -29,6 +29,11 @@ export interface Shell {
     /** Looks for new badges and stores the save. */
     keep(): void;
     fullscreen(): void;
+    /** On with the first level that is not cleared yet. */
+    resume(): void;
+    /** The game was opened from somewhere, and can be left. */
+    readonly canExit: boolean;
+    exit(): void;
 }
 
 /** One screen of the game. */
