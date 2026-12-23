@@ -1,11 +1,26 @@
-import { COLS, CRUMBLE_SHAKE, HERO_H, HERO_W, MAP_W, MAP_Y, ROWS, TILE, VIEW_H, VIEW_W } from '../sim/consts';
-import type { ObjectDef } from '../sim/defs';
-import { Cell, chaserBall, riseLevel, windStrength, type SimEvent, type World } from '../sim/world';
+import { BELT_SPEED, CRUMBLE_SHAKE, EDGE_Y, HERO_H, HERO_W, TILE, VIEW_H, VIEW_W } from '../sim/consts';
+import type { ObjectDef, Of, Spot } from '../sim/defs';
+import { barSpan, chaserBall, SAW_RADIUS, sawAt, whiteness, windStrength, type Door } from '../sim/motion';
+import { Cell, type Player, type SimEvent, type World } from '../sim/world';
 import { drawFlake, drawHero, drawMark, drawSnowman, drawSpring, Sprite, stamp, type HeroPose } from './art';
 import { drawBackground, rng } from './background';
+import { Camera } from './camera';
+import { drawCover, type Light } from './dark';
 import { drawText, textWidth } from './font';
-import { INK, PALETTES, type Palette } from './palette';
+import { INK, PALETTES, PORTALS, type Palette } from './palette';
+import { drawBar, drawBell, drawCannon, drawDoor, drawGlow, drawLantern, drawLever, drawPlate, drawPortal, drawRail, drawSaw, drawShot } from './props';
 import { blend, type Surface } from './surface';
+import { hash, ICICLE, isSolidLook, paintBelt, paintBlock, paintSpike, paintSteel, paintSwitch } from './tiles';
+import { drawVista } from './vista';
+
+/** How much further than the level its static picture goes, up and down. */
+const EDGE = 4;
+const NEAR = [
+    [0, -1],
+    [0, 1],
+    [-1, 0],
+    [1, 0],
+] as const;
 
 interface Particle {
     x: number;
@@ -48,18 +63,6 @@ interface HeroLook {
     lastY: number;
 }
 
-function hash(a: number, b: number, c = 0): number {
-    let h = (a * 374761393 + b * 668265263 + c * 2147483647) | 0;
-
-    h = Math.imul(h ^ (h >>> 13), 1274126177);
-
-    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
-}
-
-function isSolidLook(cell: number): boolean {
-    return cell === Cell.Rock || cell === Cell.Ice || cell === Cell.Crumble || cell === Cell.Fake;
-}
-
 /**
  * Draws one moment of a level: the world, the hero and every little thing that moves with him.
  * Holds only what the picture needs (particles, the snowball's wobble); the rules live in World.
@@ -70,6 +73,15 @@ export class Scene {
     public winT = -1;
     public deadT = -1;
     public mirror = 1;
+    public readonly camera = new Camera();
+    /** Drawn just behind the hero: the ghosts of a replay. */
+    public over: ((s: Surface) => void) | null = null;
+    /** The hero wears the snowman's hat: he has earned it. */
+    public hat = false;
+    /** Played with fingers: the words on the way do not speak of keys. */
+    public touch = false;
+    /** Without weather and darkness: how maps of whole levels are drawn. */
+    public plain = false;
 
     private readonly _flakes: Flake[] = [];
     private readonly _look: HeroLook = {
@@ -93,6 +105,10 @@ export class Scene {
     private readonly _rand = rng(9157);
     private _wind = 0;
     private _hideBall = false;
+    /** How brightly each lantern burns: it flares up when it is lit. */
+    private _lamps: number[] = [];
+    private _portalFlash = 0;
+    private _echoX = 0;
 
     constructor() {
         for (let i = 0; i < 90; i++) {
@@ -124,6 +140,15 @@ export class Scene {
         this._look.ballVY = 0;
         this._springs.clear();
         this.mirror = world.state.mirrored ? -1 : 1;
+        this._lamps = world.level.lanterns.map((_: unknown, k: number): number => (world.state.lit & (1 << k) ? 1 : 0));
+        this.camera.snap(world.level, p);
+    }
+
+    /** The next stretch of a replay: another world, but the picture and the snow go on. */
+    public goOn(world: World): void {
+        this._hideBall = false;
+        this._springs.clear();
+        this._lamps = world.level.lanterns.map((_: unknown, k: number): number => (world.state.lit & (1 << k) ? 1 : 0));
     }
 
     public newLevel(): void {
@@ -152,8 +177,63 @@ export class Scene {
                 case 'bump':
                     this._spark(e.x, e.y, 0xffffff, 4);
                     break;
+                case 'throw':
+                    this._look.stretch = 0.08;
+                    this._spark(e.x, e.y, INK.ball, 3);
+                    break;
+                case 'splat':
+                case 'bonk':
+                case 'jam':
+                    this.burst(e.x, e.y, 0.9);
+                    break;
+                case 'stun':
+                    this.burst(e.x, e.y, 0.8);
+                    this._spark(e.x, e.y - 3, INK.gold, 5);
+                    break;
+                case 'bell':
+                    this._spark(e.x, e.y, INK.gold, 8);
+                    break;
+                case 'lever':
+                    this._spark(e.x, e.y, world.state.toggled ? INK.setALight : INK.setBLight, 6);
+                    break;
+                case 'lantern':
+                    this._lamps[e.lantern] = 1.8;
+                    for (let k = 0; k < 14; k++) {
+                        this._add({
+                            x: e.x + (this._rand() - 0.5) * 6,
+                            y: e.y,
+                            vx: (this._rand() - 0.5) * 30,
+                            vy: -20 - this._rand() * 40,
+                            life: 0.5 + this._rand() * 0.6,
+                            colour: k % 3 ? INK.setA : INK.goldLight,
+                            size: 1,
+                            grav: -30,
+                            drag: 1.5,
+                            front: true,
+                        });
+                    }
+                    break;
+                case 'cannon':
+                    this._spark(e.x, e.y, INK.spikeLight, 4);
+                    break;
+                case 'shatter':
+                    this._spark(e.x, e.y, INK.spikeLight, 5);
+                    break;
+                case 'echo':
+                    this._spark(e.x, e.y, INK.setB, 14);
+                    break;
+                case 'portal': {
+                    this._portalFlash = 1;
+                    this._spark(e.x, e.y, PORTALS[0].core, 8);
+                    this._spark(e.toX, e.toY, PORTALS[0].core, 10);
+                    break;
+                }
+                case 'door':
+                case 'plate':
+                    this._dust(e.x, e.y, 3, 1);
+                    break;
                 case 'spring': {
-                    const key = Math.floor(e.x / TILE) + Math.floor(e.y / TILE) * COLS;
+                    const key = Math.floor(e.x / TILE) + Math.floor(e.y / TILE) * world.level.cols;
 
                     this._springs.set(key, 1);
                     this._look.stretch = 0.16;
@@ -189,7 +269,7 @@ export class Scene {
 
                         if (d.kind !== 'chaser' || !o.active) return;
 
-                        const ball = chaserBall(d, world.state.t - o.activeAt);
+                        const ball = chaserBall(d, o.x, world.state.t - o.activeAt);
 
                         this._hideBall = true;
                         for (let k = 0; k < 60; k++) {
@@ -218,7 +298,7 @@ export class Scene {
     }
 
     private _add(q: Omit<Particle, 'max'>): void {
-        if (this.particles.length > 500) return;
+        if (this.particles.length > 600) return;
         this.particles.push({ ...q, max: q.life });
     }
 
@@ -367,8 +447,8 @@ export class Scene {
         const world0 = world.level.def.world;
 
         for (const f of this._flakes) {
-            f.y += f.speed * dt * (world0 === 1 ? 0.35 : 1);
-            f.x += (Math.sin(world.state.t * 0.6 + f.phase) * f.sway + this._wind * 0.6 + (world0 === 2 ? -10 : 0)) * dt;
+            f.y += f.speed * dt * (world0 === 1 || world0 === 4 ? 0.35 : world0 === 5 ? 2.4 : 1);
+            f.x += (Math.sin(world.state.t * 0.6 + f.phase) * f.sway + this._wind * 0.6 + (world0 === 2 || world0 === 6 ? -10 : world0 === 5 ? -90 : 0)) * dt;
             if (f.y > VIEW_H + 2) {
                 f.y = -2;
                 f.x = this._rand() * VIEW_W;
@@ -379,6 +459,9 @@ export class Scene {
 
         if (this.winT >= 0) this.winT += dt;
         if (this.deadT >= 0) this.deadT += dt;
+        this._portalFlash = Math.max(0, this._portalFlash - dt * 3);
+        for (let k = 0; k < this._lamps.length; k++) if (this._lamps[k] > 1) this._lamps[k] = Math.max(1, this._lamps[k] - dt * 1.6);
+        if (world.state.status !== 'dead') this._follow(dt, world);
 
         const want = world.state.mirrored ? -1 : 1;
 
@@ -386,28 +469,140 @@ export class Scene {
         if (Math.abs(want - this.mirror) < 0.01) this.mirror = want;
     }
 
+    /** Takes the camera along; the falling snow slides back past it. */
+    private _follow(dt: number, world: World): void {
+        const { x, y } = this.camera;
+
+        this.camera.update(dt, world.level, world.state.player);
+        for (const f of this._flakes) {
+            const k = f.front ? 1.1 : 0.6;
+
+            f.x -= (this.camera.x - x) * k;
+            f.y -= (this.camera.y - y) * k;
+            if (f.y < -4) f.y += VIEW_H + 4;
+        }
+    }
+
     // ----------------------------------------------------------------------------- drawing
 
     public draw(s: Surface, world: World, time: number): void {
         const level = world.level;
         const pal = PALETTES[level.def.world];
-        const p = world.state.player;
-        const lean = (p.x + HERO_W / 2 - MAP_W / 2) / (MAP_W / 2);
+        const cam = this.camera;
 
-        drawBackground(s, level.def.world, pal, time, lean);
-        this._drawFlakes(s, pal, false);
+        s.shift(0, 0);
+        if (level.def.world > 2) drawVista(s, level.def.world, pal, time, cam.x, cam.y + EDGE_Y, level.index % 5);
+        else {
+            const middle = level.w / 2;
+
+            drawBackground(s, level.def.world, pal, time, (world.state.player.x + HERO_W / 2 - middle) / middle);
+        }
+        if (!this.plain) this._drawFlakes(s, pal, false);
+
+        s.shift(-cam.x, -cam.y);
         this._drawZones(s, world, time);
+        this._drawFixtures(s, world, time);
         this._drawStatic(s, world, pal);
         this._drawDynamic(s, world, pal, time);
-        this._drawTexts(s, world, time);
+        if (!world.level.def.dark || this.plain) this._drawTexts(s, world, time, pal);
         this._drawGoal(s, world, time);
-        for (const m of this.marks) drawMark(s, m.x, m.y + MAP_Y, 0.45);
+        for (const m of this.marks) drawMark(s, m.x, m.y, 0.45);
         this._drawFlake(s, world, time);
-        this._drawHazards(s, world, time, pal);
+        this._drawEcho(s, world, time);
+        this._drawTwin(s, world);
+        this.over?.(s);
         this._drawHero(s, world, time);
+        this._drawHazards(s, world, time, pal);
         this._drawParticles(s);
-        this._drawFlakes(s, pal, true);
+        if (!this.plain) this._drawCover(s, world, time);
+        this._drawSay(s, world);
+
+        s.shift(0, 0);
+        if (!this.plain) this._drawFlakes(s, pal, true);
         if (this.mirror !== 1) s.squeezeX(0, VIEW_W, 0, VIEW_H, this.mirror, pal.sky[2]);
+    }
+
+    /** The dark of the depths and the white of the storm, with holes where there is light. */
+    private _drawCover(s: Surface, world: World, time: number): void {
+        const { def } = world.level;
+
+        if (def.dark) {
+            drawCover(s, this._lights(world, time, 48), 0x040209, 0.95);
+            this._drawGlints(s, world, time);
+            // Words glow by themselves, or nobody would ever read them.
+            this._drawTexts(s, world, time, PALETTES[def.world]);
+        } else if (def.whiteout) drawCover(s, this._lights(world, time, 27), 0xdce6f4, whiteness(def.whiteout, world.state.t) * 0.97);
+    }
+
+    private _lights(world: World, time: number, own: number): Light[] {
+        const st = world.state;
+        const { level } = world;
+        const out: Light[] = [];
+        const add = (x: number, y: number, r: number, k = 1): void => {
+            if (x > this.camera.x - r && x < this.camera.x + VIEW_W + r && y > this.camera.y - r && y < this.camera.y + VIEW_H + r) out.push({ x, y, r, k });
+        };
+
+        if (st.status !== 'dead') add(st.player.x + 3, st.player.y + 3, own + Math.sin(time * 5) * 1.2);
+        level.lanterns.forEach(({ c, r, g }, k: number): void => {
+            const lit = this._lamps[k] ?? 0;
+
+            add(c * TILE + 4, r * TILE + (g === 1 ? -4 : 12), lit > 0 ? 44 * lit + Math.sin(time * 6 + c) : 15, lit > 0 ? 1 : 0.6);
+        });
+        if (st.goal) add(st.goal.x, st.goal.y - 9, 26, 0.85);
+        // They hold a light too, and that is the trouble with them.
+        for (const [c, r] of level.biters) add(c * TILE + 4, r * TILE, 26, 0.85);
+        for (const [c, r] of level.bells) add(c * TILE + 4, r * TILE + 4, 15, 0.7);
+        for (const [c, r] of level.levers) add(c * TILE + 4, r * TILE + 4, 14, 0.7);
+        if (level.flake && !st.flakeGot) add(level.flake[0] * TILE + 4, level.flake[1] * TILE + 4, 16, 0.8);
+        if (st.ball) add(st.ball.x, st.ball.y, 24, 0.9);
+        for (const q of st.shots) add(q.x, q.y, 11, 0.7);
+        level.objects.forEach((d: ObjectDef, i: number): void => {
+            if (!world.exists(i)) return;
+            if (d.kind === 'glow') add(d.at[0] * TILE + 4, d.at[1] * TILE + 4, (d.radius ?? 30) * (1 + Math.sin(time * 1.4 + d.at[0]) * 0.05), 0.9);
+            else if (d.kind === 'portal') for (const end of level.doors[i] ?? []) add(end.cx, end.base - 6, 22, 0.9);
+            else if (d.kind === 'plate') for (const [c, r] of level.tiles[i]) add(c * TILE + 4, r * TILE + 6, 12, 0.6);
+            else if (d.kind === 'saw') {
+                const [x, y] = sawAt(d, world.since(i));
+
+                add(x, y, 14, 0.55);
+            }
+        });
+
+        return out;
+    }
+
+    /** In the dark the points of spikes still catch a little light: enough for whoever looks. */
+    private _drawGlints(s: Surface, world: World, time: number): void {
+        const { cells, cols } = world.level;
+        const [c0, r0, c1, r1] = this._window(world);
+
+        for (let r = r0; r <= r1; r++) {
+            for (let c = c0; c <= c1; c++) {
+                const cell = cells[r * cols + c] as Cell;
+
+                if (cell < Cell.SpikeUp || cell > Cell.SpikeRight) continue;
+
+                const a = 0.16 + 0.22 * Math.max(0, Math.sin(time * 1.7 + hash(c, r) * 6.3));
+                const x = c * TILE;
+                const y = r * TILE;
+
+                if (cell === Cell.SpikeUp) for (const dx of [1, 5]) s.px(x + dx, y + 3, INK.spikeLight, a);
+                else if (cell === Cell.SpikeDown) for (const dx of [2, 6]) s.px(x + dx, y + 4, INK.spikeLight, a);
+                else for (const dy of [1, 5]) s.px(x + (cell === Cell.SpikeLeft ? 3 : 4), y + dy, INK.spikeLight, a);
+            }
+        }
+    }
+
+    /** The cells in the picture: [col0, row0, col1, row1]. */
+    private _window(world: World): [number, number, number, number] {
+        const { cols, rows } = world.level;
+
+        return [
+            Math.max(0, Math.floor(this.camera.x / TILE)),
+            Math.max(0, Math.floor(this.camera.y / TILE)),
+            Math.min(cols - 1, Math.floor((this.camera.x + VIEW_W) / TILE)),
+            Math.min(rows - 1, Math.floor((this.camera.y + VIEW_H) / TILE)),
+        ];
     }
 
     private _drawFlakes(s: Surface, pal: Palette, front: boolean): void {
@@ -417,50 +612,50 @@ export class Scene {
         }
     }
 
-    /** The tiles that never change, drawn once per level. */
+    /** The tiles that never change, drawn once per level. A little more than the level is tall. */
     private _staticLayer(world: World, pal: Palette): Sprite {
-        const key = `${world.level.index}`;
+        const { level } = world;
+        const key = `${level.index}`;
 
         if (this._tiles && this._tilesFor === key) return this._tiles;
 
-        const sp = new Sprite(VIEW_W, VIEW_H);
-        const cells = world.level.cells;
-        const at = (c: number, r: number): number => (c < 0 || c >= COLS || r < 0 || r >= ROWS ? (r >= ROWS ? Cell.Rock : Cell.Empty) : cells[r * COLS + c]);
+        const { cells, cols, rows } = level;
+        const sp = new Sprite(level.w, level.h + EDGE * 2);
+        // Past the top and the bottom rock goes on as it was at the edge.
+        const at = (c: number, r: number): number => {
+            if (c < 0 || c >= cols) return Cell.Empty;
+            if (r < 0 || r >= rows) return isSolidLook(cells[(r < 0 ? 0 : rows - 1) * cols + c]) ? Cell.Rock : Cell.Empty;
+
+            return cells[r * cols + c];
+        };
         // How far each solid cell is from open air: rock darkens with depth, evenly from every side.
-        const depth = new Int8Array(COLS * ROWS).fill(9);
+        const depth = new Int8Array(cols * rows).fill(9);
         const queue: number[] = [];
 
-        for (let r = 0; r < ROWS; r++) {
-            for (let c = 0; c < COLS; c++) {
-                if (!isSolidLook(cells[r * COLS + c])) continue;
+        for (let r = 0; r < rows; r++) {
+            for (let c = 0; c < cols; c++) {
+                if (!isSolidLook(cells[r * cols + c])) continue;
 
-                const open = [[0, -1], [0, 1], [-1, 0], [1, 0]].some(([dc, dr]) => {
-                    const cc = c + dc;
-                    const rr = r + dr;
-
-                    if (cc < 0 || cc >= COLS || rr >= ROWS) return false;
-
-                    return rr < 0 || !isSolidLook(cells[rr * COLS + cc]);
-                });
+                const open = NEAR.some(([dc, dr]): boolean => c + dc >= 0 && c + dc < cols && !isSolidLook(at(c + dc, r + dr)));
 
                 if (open) {
-                    depth[r * COLS + c] = 0;
-                    queue.push(r * COLS + c);
+                    depth[r * cols + c] = 0;
+                    queue.push(r * cols + c);
                 }
             }
         }
         for (let q = 0; q < queue.length; q++) {
             const i = queue[q];
-            const c = i % COLS;
-            const r = Math.floor(i / COLS);
+            const c = i % cols;
+            const r = Math.floor(i / cols);
 
-            for (const [dc, dr] of [[0, -1], [0, 1], [-1, 0], [1, 0]]) {
+            for (const [dc, dr] of NEAR) {
                 const cc = c + dc;
                 const rr = r + dr;
 
-                if (cc < 0 || cc >= COLS || rr < 0 || rr >= ROWS) continue;
+                if (cc < 0 || cc >= cols || rr < 0 || rr >= rows) continue;
 
-                const j = rr * COLS + cc;
+                const j = rr * cols + cc;
 
                 if (isSolidLook(cells[j]) && depth[j] > depth[i] + 1) {
                     depth[j] = depth[i] + 1;
@@ -469,21 +664,21 @@ export class Scene {
             }
         }
 
-        for (let r = 0; r < ROWS; r++) {
-            for (let c = 0; c < COLS; c++) {
-                const cell = cells[r * COLS + c] as Cell;
+        for (let r = -1; r <= rows; r++) {
+            for (let c = 0; c < cols; c++) {
+                const cell = at(c, r) as Cell;
                 const x = c * TILE;
-                const y = r * TILE + MAP_Y;
+                const y = r * TILE + EDGE;
 
                 if (cell === Cell.Rock || cell === Cell.Ice) {
                     paintBlock(sp, x, y, pal, cell === Cell.Ice ? 'ice' : 'rock', {
-                        up: isSolidLook(at(c, r - 1)),
-                        down: isSolidLook(at(c, r + 1)),
-                        left: isSolidLook(at(c - 1, r)),
-                        right: isSolidLook(at(c + 1, r)),
-                        depth: Math.min(3, depth[r * COLS + c]),
-                        seed: hash(c, r, world.level.index),
-                        world: world.level.def.world,
+                        up: r < 0 || isSolidLook(at(c, r - 1)),
+                        down: r >= rows || isSolidLook(at(c, r + 1)),
+                        left: c === 0 || isSolidLook(at(c - 1, r)),
+                        right: c === cols - 1 || isSolidLook(at(c + 1, r)),
+                        depth: r < 0 || r >= rows ? 3 : Math.min(3, depth[r * cols + c]),
+                        seed: hash(c, r, level.index),
+                        world: level.def.world,
                     });
                 } else if (cell >= Cell.SpikeUp && cell <= Cell.SpikeRight) {
                     paintSpike(sp, x, y, cell, 1);
@@ -499,24 +694,69 @@ export class Scene {
     }
 
     private _drawStatic(s: Surface, world: World, pal: Palette): void {
-        this._staticLayer(world, pal).blit(s, 0, 0);
+        this._staticLayer(world, pal).blit(s, 0, -EDGE);
+    }
+
+    /** What stands behind the ground: rails, portals, lamps, bells. */
+    private _drawFixtures(s: Surface, world: World, time: number): void {
+        const st = world.state;
+        const { level } = world;
+        const pal = PALETTES[level.def.world];
+
+        level.objects.forEach((d: ObjectDef, i: number): void => {
+            if (!world.exists(i)) return;
+            if (d.kind === 'saw' && d.points.length > 1) drawRail(s, d.points, !!d.round, pal.rockLight);
+            else if (d.kind === 'glow' && s.shows(d.at[0] * TILE - 8, d.at[1] * TILE - 8, 24, 24)) drawGlow(s, d.at[0] * TILE, d.at[1] * TILE, d.tone ?? 0, time);
+            else if (d.kind === 'portal') {
+                for (const end of level.doors[i] as readonly Door[]) {
+                    if (s.shows(end.cx - 20, end.base - 24, 40, 40)) drawPortal(s, end, d.tone ?? 0, time, this._portalFlash);
+                }
+            } else if (d.kind === 'plate') {
+                for (const [c, r] of level.tiles[i]) drawPlate(s, c * TILE, r * TILE, st.objs[i].inside);
+            }
+        });
+        level.lanterns.forEach(({ c, r, g }, k: number): void => {
+            if (s.shows(c * TILE - 20, r * TILE - 24, 48, 48)) drawLantern(s, c * TILE, r * TILE, g === -1, this._lamps[k] ?? 0, time);
+        });
+        level.bells.forEach(([c, r]: Spot, k: number): void => {
+            const ago = st.t - st.bellAt[k];
+
+            drawBell(s, c * TILE, r * TILE, ago < 1.4 ? Math.sin(ago * 24) * Math.exp(-ago * 2.6) : 0, time);
+        });
+        for (const [c, r] of level.levers) drawLever(s, c * TILE, r * TILE, st.toggled, st.t - st.toggledAt);
     }
 
     private _drawDynamic(s: Surface, world: World, pal: Palette, time: number): void {
         const st = world.state;
-        const cells = world.level.cells;
-        const solidAt = (c: number, r: number): boolean => c >= 0 && c < COLS && r >= 0 && r < ROWS && isSolidLook(cells[r * COLS + c]);
+        const { cells, cols, rows, def } = world.level;
+        const solidAt = (c: number, r: number): boolean => c >= 0 && c < cols && r >= 0 && r < rows && isSolidLook(cells[r * cols + c]);
+        const [c0, r0, c1, r1] = this._window(world);
+        const pop = Math.max(0, 1 - (st.t - st.toggledAt) / 0.14);
+        const left = world.beatLeft;
+        const blink = left < 0.4 && Math.floor(left * 20) % 2 === 0;
+        const flip = def.beltsFlip && st.toggled ? -1 : 1;
 
-        for (let r = 0; r < ROWS; r++) {
-            for (let c = 0; c < COLS; c++) {
-                const i = r * COLS + c;
+        for (let r = r0; r <= r1; r++) {
+            for (let c = c0; c <= c1; c++) {
+                const i = r * cols + c;
                 const cell = cells[i] as Cell;
-                const x = c * TILE;
-                const y = r * TILE + MAP_Y;
 
-                if (cell === Cell.Crumble) {
-                    const t = st.crumble[i];
-                    const shape = { up: solidAt(c, r - 1), down: solidAt(c, r + 1), left: solidAt(c - 1, r), right: solidAt(c + 1, r), depth: 0, seed: hash(c, r, 7), world: world.level.def.world };
+                if (cell < Cell.Fake || cell === Cell.Ledge) continue;
+
+                const x = c * TILE;
+                const y = r * TILE;
+
+                if (cell === Cell.BeltLeft || cell === Cell.BeltRight) {
+                    const way = ((cell === Cell.BeltRight ? 1 : -1) * flip) as 1 | -1;
+
+                    paintBelt(s, x, y, way, way * st.t * BELT_SPEED, { left: cells[i - 1] !== cell || c === 0, right: cells[i + 1] !== cell || c === cols - 1 });
+                } else if (cell === Cell.SetA || cell === Cell.SetB) {
+                    const solid = (cell === Cell.SetB) === st.toggled;
+
+                    paintSwitch(s, x, y, cell === Cell.SetB, solid, solid ? pop : 0, blink);
+                } else if (cell === Cell.Crumble) {
+                    const t = world.crumbleAt(i);
+                    const shape = { up: solidAt(c, r - 1), down: solidAt(c, r + 1), left: solidAt(c - 1, r), right: solidAt(c + 1, r), depth: 0, seed: hash(c, r, 7), world: def.world };
 
                     if (t < 0) paintBlock(s, x, y, pal, 'crumble', shape);
                     else if (t < CRUMBLE_SHAKE) paintBlock(s, x + (Math.floor(t * 60) % 2 ? 1 : -1), y, pal, 'crumble', shape);
@@ -527,11 +767,11 @@ export class Scene {
                         paintBlock(s, x + Math.round(k * 6), y + Math.round(170 * k * k), pal, 'crumble', { ...shape, half: 'right' }, 1 - k / 0.7);
                     }
                 } else if (cell === Cell.Fake) {
-                    const shape = { up: solidAt(c, r - 1), down: solidAt(c, r + 1), left: solidAt(c - 1, r), right: solidAt(c + 1, r), depth: 0, seed: hash(c, r, 3), world: world.level.def.world };
+                    const shape = { up: solidAt(c, r - 1), down: solidAt(c, r + 1), left: solidAt(c - 1, r), right: solidAt(c + 1, r), depth: 0, seed: hash(c, r, 3), world: def.world };
 
-                    paintBlock(s, x, y, pal, 'fake', shape, st.revealed[i] ? 0.28 : 1);
+                    paintBlock(s, x, y, pal, 'fake', shape, world.knownAt(i) ? 0.28 : 1);
                 } else if (cell === Cell.Hidden) {
-                    if (st.revealed[i]) {
+                    if (world.knownAt(i)) {
                         s.rect(x, y, TILE, TILE, pal.iceLight, 0.18);
                         s.rect(x, y, TILE, 1, pal.iceLight, 0.7);
                         s.rect(x, y + 7, TILE, 1, pal.ice, 0.5);
@@ -561,21 +801,36 @@ export class Scene {
             if (!world.exists(index)) return;
 
             const o = st.objs[index];
+            const box = world.level.boxes[index];
 
+            if (box && !s.shows(box[0] + o.x - 8, box[1] + o.y - 12, box[2] - box[0] + 16, box[3] - box[1] + 24)) return;
             if (d.kind === 'mover') this._drawMover(s, world, d, o.x, o.y, pal);
             else if (d.kind === 'block' && o.active) this._drawGroup(s, world, d.group, 0, 0, pal, 'ice', d.label);
             else if (d.kind === 'spikes') this._drawSpikeGroup(s, world, d, o.out);
+            else if (d.kind === 'door') {
+                const tiles = world.level.tiles[index];
+
+                for (const [c, r] of tiles) drawDoor(s, c * TILE, r * TILE, o.out, !tiles.some(([c2, r2]: Spot): boolean => c2 === c && r2 === r - 1));
+            } else if (d.kind === 'bar' && o.active) {
+                const [from, to] = barSpan(d, world.since(index));
+
+                drawBar(s, d.from * TILE, (d.to + 1) * TILE, d.row * TILE, from, to, time);
+            } else if (d.kind === 'cannon') {
+                const next = d.period - ((((st.t - (d.when ? o.activeAt : 0) - (d.phase ?? 0)) % d.period) + d.period) % d.period);
+
+                drawCannon(s, d.at[0] * TILE, d.at[1] * TILE, d.dir, o.active ? Math.max(0, 1 - next / 0.45) : 0, Math.max(0, o.wait - st.t));
+            }
         });
     }
 
-    private _drawMover(s: Surface, world: World, d: Extract<ObjectDef, { kind: 'mover' }>, ox: number, oy: number, pal: Palette): void {
+    private _drawMover(s: Surface, world: World, d: Of<'mover'>, ox: number, oy: number, pal: Palette): void {
         if (d.look === 'letters') {
             const tiles = world.level.groups.get(d.group) ?? [];
             const text = d.text ?? '';
 
-            tiles.forEach(([c, r]: readonly [number, number], i: number): void => {
+            tiles.forEach(([c, r]: Spot, i: number): void => {
                 const x = c * TILE + ox;
-                const y = r * TILE + oy + MAP_Y;
+                const y = r * TILE + oy;
 
                 s.rect(x, y, TILE, TILE, INK.text);
                 s.rect(x, y + 7, TILE, 1, INK.textDim);
@@ -588,7 +843,7 @@ export class Scene {
         if (d.look === 'icicle') {
             for (const [c, r] of world.level.groups.get(d.group) ?? []) {
                 const x = c * TILE + Math.round(ox);
-                const y = r * TILE + Math.round(oy) + MAP_Y;
+                const y = r * TILE + Math.round(oy);
 
                 stamp(s, ICICLE, x, y, { a: pal.iceLight, b: pal.ice, c: blend(pal.ice, pal.rockDark, 0.4) });
             }
@@ -598,14 +853,14 @@ export class Scene {
         this._drawGroup(s, world, d.group, ox, oy, pal, d.look ?? 'rock');
     }
 
-    private _drawGroup(s: Surface, world: World, group: string, ox: number, oy: number, pal: Palette, look: 'rock' | 'ice' | 'crate', label?: string): void {
+    private _drawGroup(s: Surface, world: World, group: string, ox: number, oy: number, pal: Palette, look: 'rock' | 'ice' | 'crate' | 'steel', label?: string): void {
         const tiles = world.level.groups.get(group) ?? [];
-        const set = new Set(tiles.map(([c, r]: readonly [number, number]): number => r * COLS + c));
-        const has = (c: number, r: number): boolean => set.has(r * COLS + c);
+        const set = new Set(tiles.map(([c, r]: Spot): number => r * 4096 + c));
+        const has = (c: number, r: number): boolean => set.has(r * 4096 + c);
 
         for (const [c, r] of tiles) {
             const x = c * TILE + Math.round(ox);
-            const y = r * TILE + Math.round(oy) + MAP_Y;
+            const y = r * TILE + Math.round(oy);
             const shape = {
                 up: has(c, r - 1),
                 down: has(c, r + 1),
@@ -617,22 +872,23 @@ export class Scene {
                 seam: true,
             };
 
-            paintBlock(s, x, y, pal, look === 'crate' ? 'crate' : look, shape);
+            if (look === 'steel') paintSteel(s, x, y, shape);
+            else paintBlock(s, x, y, pal, look, shape);
         }
         if (label && tiles.length) {
             const [c, r] = tiles[0];
 
-            drawText(s, label, c * TILE + ox, r * TILE + oy + MAP_Y - 7, INK.textDim);
+            drawText(s, label, c * TILE + ox, r * TILE + oy - 7, INK.textDim);
         }
     }
 
-    private _drawSpikeGroup(s: Surface, world: World, d: Extract<ObjectDef, { kind: 'spikes' }>, out: number): void {
+    private _drawSpikeGroup(s: Surface, world: World, d: Of<'spikes'>, out: number): void {
         const cell = d.dir === 'down' ? Cell.SpikeDown : d.dir === 'left' ? Cell.SpikeLeft : d.dir === 'right' ? Cell.SpikeRight : Cell.SpikeUp;
         const pal = PALETTES[world.level.def.world];
 
         for (const [c, r] of world.level.groups.get(d.group) ?? []) {
             const x = c * TILE;
-            const y = r * TILE + MAP_Y;
+            const y = r * TILE;
 
             if (out <= 0) {
                 // Two hairline cracks where they wait: there for whoever looks.
@@ -654,7 +910,7 @@ export class Scene {
 
             const [c0, r0, c1, r1] = d.zone;
             const x0 = c0 * TILE;
-            const y0 = r0 * TILE + MAP_Y;
+            const y0 = r0 * TILE;
             const w = (c1 - c0 + 1) * TILE;
             const h = (r1 - r0 + 1) * TILE;
 
@@ -696,26 +952,41 @@ export class Scene {
         });
     }
 
-    private _drawTexts(s: Surface, world: World, time: number): void {
+    private _drawTexts(s: Surface, world: World, time: number, pal: Palette): void {
         world.defs.forEach((d: ObjectDef, i: number): void => {
             if (d.kind !== 'text' || !world.exists(i)) return;
             if (d.when && !world.state.objs[i].active) return;
 
-            const colour = d.tone === 'warn' ? INK.warn : d.tone === 'snow' ? INK.text : INK.textDim;
+            // Against the sunrise of the last levels only dark ink can be read.
+            const bright = pal === PALETTES[6] && world.level.index % 5 >= 3;
+            const colour = d.tone === 'warn' ? (bright ? 0x9c1650 : INK.warn) : bright ? 0x24184a : d.tone === 'snow' ? INK.text : pal.sign;
 
-            drawText(s, d.text, d.at[0] * TILE, d.at[1] * TILE + MAP_Y + 1, colour, { alpha: 0.85, wave: d.tone === 'warn' ? 0.6 : 0, time });
+            drawText(s, (this.touch && d.touch) || d.text, d.at[0] * TILE, d.at[1] * TILE + 1, colour, {
+                outline: bright ? null : pal.rockDeep,
+                wave: d.tone === 'warn' ? 0.6 : 0,
+                time,
+            });
         });
     }
 
     private _drawGoal(s: Surface, world: World, time: number): void {
-        for (const [c, r] of world.level.biters) {
+        world.level.biters.forEach(([c, r]: Spot, k: number): void => {
             const x = c * TILE + TILE / 2;
-            const y = (r + 1) * TILE + MAP_Y;
+            const y = (r + 1) * TILE;
             const dead = world.state.status === 'dead' && world.state.cause === 'bite';
             const twitch = Math.sin(time * 1.3 + c) > 0.97 ? 1 : 0;
+            const stun = world.state.stunUntil[k] - world.state.t;
 
-            drawSnowman(s, x, y, { bite: dead ? Math.min(1, (this.deadT + 0.01) * 6) : 0, wobble: twitch });
-        }
+            if (!s.shows(x - 10, y - 24, 20, 28)) return;
+            drawSnowman(s, x, y, { bite: dead ? Math.min(1, (this.deadT + 0.01) * 6) : 0, wobble: stun > 0 ? Math.sin(time * 18) : twitch });
+            if (stun > 0) {
+                for (let n = 0; n < 3; n++) {
+                    const a = time * 5 + (n * Math.PI * 2) / 3;
+
+                    s.px(x + Math.cos(a) * 7, y - 17 + Math.sin(a) * 2, INK.gold, Math.min(1, stun * 2));
+                }
+            }
+        });
 
         const g = world.state.goal;
 
@@ -724,20 +995,24 @@ export class Scene {
         const won = world.state.status === 'won';
         const breathe = Math.sin(time * 2) > 0.92 ? 1 : 0;
 
-        drawSnowman(s, g.x, g.y + MAP_Y - (g.hop < 1 ? 0 : breathe * 0), { head: won && this.winT > 0.42 });
+        drawSnowman(s, g.x, g.y - (g.hop < 1 ? 0 : breathe * 0), { head: won && this.winT > 0.42 });
 
-        const say = world.state.say;
+    }
 
-        if (say) {
-            const w = textWidth(say.text) + 6;
-            const bx = Math.round(g.x - w / 2);
-            const by = Math.round(g.y + MAP_Y - 30);
+    /** What the snowman has to say. */
+    private _drawSay(s: Surface, world: World): void {
+        const { say, goal: g } = world.state;
 
-            s.rect(bx, by, w, 9, INK.text);
-            s.rect(bx + 1, by + 9, w - 2, 1, INK.textDim);
-            s.px(Math.round(g.x), by + 10, INK.text);
-            drawText(s, say.text, bx + 3, by + 2, INK.panel);
-        }
+        if (!say || !g) return;
+
+        const w = textWidth(say.text) + 6;
+        const bx = Math.max(this.camera.x + 3, Math.min(this.camera.x + VIEW_W - w - 3, Math.round(g.x - w / 2)));
+        const by = Math.max(this.camera.y + 3, Math.round(g.y - 30));
+
+        s.rect(bx, by, w, 9, INK.text);
+        s.rect(bx + 1, by + 9, w - 2, 1, INK.textDim);
+        s.px(Math.round(g.x), by + 10, INK.text);
+        drawText(s, say.text, bx + 3, by + 2, INK.panel);
     }
 
     private _drawFlake(s: Surface, world: World, time: number): void {
@@ -752,51 +1027,139 @@ export class Scene {
 
             const a = time * 3;
 
-            drawFlake(s, p.x + 3 + Math.cos(a) * 9, p.y + MAP_Y + Math.sin(a) * 4 - 4, time, 0.9);
+            drawFlake(s, p.x + 3 + Math.cos(a) * 9, p.y + Math.sin(a) * 4 - 4, time, 0.9);
 
             return;
         }
-        drawFlake(s, f[0] * TILE + 4, f[1] * TILE + 4 + MAP_Y + Math.round(Math.sin(time * 2.2)), time);
+        drawFlake(s, f[0] * TILE + 4, f[1] * TILE + 4 + Math.round(Math.sin(time * 2.2)), time);
     }
 
     private _drawHazards(s: Surface, world: World, time: number, pal: Palette): void {
+        const st = world.state;
+
         world.defs.forEach((d: ObjectDef, i: number): void => {
-            const o = world.state.objs[i];
+            const o = st.objs[i];
 
             if (!world.exists(i) || !o.active) return;
-            if (d.kind === 'chaser') {
-                if (this._hideBall) return;
+            if (d.kind === 'chaser') this._drawBall(s, d, o.x, st.t - o.activeAt, pal);
+            else if (d.kind === 'saw') {
+                const [x, y] = sawAt(d, world.since(i));
+                const r = d.radius ?? SAW_RADIUS;
 
-                const ball = chaserBall(d, world.state.t - o.activeAt);
-                const cy = ball.y + MAP_Y;
-
-                s.disc(ball.x, cy, ball.r, pal.snowShade);
-                s.disc(ball.x - ball.r * 0.12, cy - ball.r * 0.12, ball.r * 0.9, pal.snow);
-                s.disc(ball.x - ball.r * 0.35, cy - ball.r * 0.4, ball.r * 0.35, 0xffffff, 0.6);
-                // Clumps of snow going round, so it reads as rolling.
-                for (let k = 0; k < 6; k++) {
-                    const a = (ball.x / ball.r) + (k * Math.PI) / 3;
-                    const rr = ball.r * 0.62;
-
-                    s.disc(ball.x + Math.cos(a) * rr, cy + Math.sin(a) * rr, 1.6, pal.snowShade, 0.8);
-                }
-                s.rect(ball.x - ball.r, ball.y + MAP_Y + ball.r - 1, ball.r * 2, 1, INK.shadow, 0.35);
+                if (s.shows(x - r - 2, y - r - 2, r * 2 + 4, r * 2 + 4)) drawSaw(s, x, y, r, time * (i % 2 ? -1 : 1));
             } else if (d.kind === 'rise') {
-                const level = riseLevel(d, world.state.t - o.activeAt) + MAP_Y;
+                const level = world.riseAt(i);
+                const from = this.camera.x;
+                const floor = this.camera.y + VIEW_H;
 
-                for (let x = 0; x < VIEW_W; x++) {
+                for (let x = from; x < from + VIEW_W; x++) {
                     const top = Math.round(level + Math.sin(x * 0.19 + time * 3.1) * 1.6 + Math.sin(x * 0.07 - time * 1.7) * 1.2);
 
-                    s.vline(x, top, VIEW_H, pal.snowShade);
+                    if (top > floor) continue;
+                    s.vline(x, top, floor, pal.snowShade);
                     s.px(x, top, 0xffffff);
                     s.px(x, top + 1, pal.snow);
                 }
+            } else if (d.kind === 'wall') {
+                if (d.look === 'plow') this._drawPlow(s, o.x, time);
+                else this._drawWall(s, o.x, time, pal);
             }
         });
+        for (const q of st.shots) if (s.shows(q.x - 8, q.y - 8, 16, 16)) drawShot(s, q.x, q.y, q.vx, q.vy);
+        if (st.ball) {
+            const { x, y, vx, vy } = st.ball;
+
+            for (let k = 1; k <= 4; k++) s.px(x - vx * 0.012 * k, y - vy * 0.012 * k, INK.ball, 0.5 - k * 0.1);
+            s.disc(x, y, 2.2, INK.ball);
+            s.px(x + 1, y + 1, INK.ballShade);
+        }
     }
 
-    private _pose(world: World): HeroPose {
-        const p = world.state.player;
+    private _drawBall(s: Surface, d: Of<'chaser'>, startX: number, elapsed: number, pal: Palette): void {
+        if (this._hideBall) return;
+
+        const ball = chaserBall(d, startX, elapsed);
+
+        s.disc(ball.x, ball.y, ball.r, pal.snowShade);
+        s.disc(ball.x - ball.r * 0.12, ball.y - ball.r * 0.12, ball.r * 0.9, pal.snow);
+        s.disc(ball.x - ball.r * 0.35, ball.y - ball.r * 0.4, ball.r * 0.35, 0xffffff, 0.6);
+        // Clumps of snow going round, so it reads as rolling.
+        for (let k = 0; k < 6; k++) {
+            const a = ball.x / ball.r + (k * Math.PI) / 3;
+            const rr = ball.r * 0.62;
+
+            s.disc(ball.x + Math.cos(a) * rr, ball.y + Math.sin(a) * rr, 1.6, pal.snowShade, 0.8);
+        }
+        s.rect(ball.x - ball.r, ball.y + ball.r - 1, ball.r * 2, 1, INK.shadow, 0.35);
+    }
+
+    /** The front of an avalanche, as tall as the picture: snow boiling over itself. */
+    private _drawWall(s: Surface, front: number, time: number, pal: Palette): void {
+        const x0 = this.camera.x;
+        const y0 = this.camera.y;
+
+        if (front < x0 - 14) return;
+        for (let k = 0; k < 13; k++) {
+            // Billows roll down the front and swell as they go.
+            const at = ((k * 29 + time * 46) % (VIEW_H + 44)) - 22;
+            const r = 8 + 5 * hash(k, 3) + Math.sin(time * 5 + k) * 1.5;
+
+            s.disc(front - r * 0.55 - 2, y0 + at, r, pal.snow);
+            s.disc(front - r * 0.8 - 2, y0 + at + r * 0.25, r * 0.8, pal.snowShade);
+        }
+        for (let y = 0; y < VIEW_H; y++) {
+            const edge = Math.round(front - 6 + Math.sin(y * 0.11 + time * 7) * 2.6 + Math.sin(y * 0.31 - time * 11) * 1.6);
+
+            if (edge <= x0) continue;
+            s.rect(x0, y0 + y, edge - x0, 1, pal.snowShade);
+            s.rect(edge - 3, y0 + y, 3, 1, pal.snow);
+            const deep = Math.max(0, edge - 22 - Math.round(Math.sin(y * 0.09 - time * 4) * 6) - x0);
+
+            if (deep > 0) s.rect(x0, y0 + y, deep, 1, blend(pal.snowShade, pal.sky[3], 0.35));
+        }
+        for (let k = 0; k < 16; k++) {
+            const a = hash(k, 9);
+            const run = (time * (1.4 + a) + a * 5) % 1;
+
+            s.px(front + run * 16, y0 + ((hash(k, 21) * VIEW_H + time * 30) % VIEW_H), 0xffffff, 0.9 - run * 0.9);
+        }
+    }
+
+    /** The snow plough: a stack of turning drums with a cabin behind, as tall as the picture. */
+    private _drawPlow(s: Surface, front: number, time: number): void {
+        const x0 = this.camera.x;
+        const y0 = this.camera.y;
+
+        if (front < x0 - 6) return;
+
+        const back = front - 20;
+
+        if (back > x0) {
+            s.rect(x0, y0, back - x0, VIEW_H, INK.steelDark);
+            for (let y = 0; y < VIEW_H; y += 24) {
+                s.rect(x0, y0 + y, back - x0, 1, 0x262a42);
+                s.rect(x0, y0 + y + 1, back - x0, 1, INK.steel, 0.5);
+                for (let x = Math.floor(x0 / 24) * 24; x < back; x += 24) s.rect(x + 11, y0 + y + 4, 2, 2, INK.steel);
+            }
+            s.rect(back - 3, y0, 3, VIEW_H, INK.steel);
+            // Hazard lights, one after the other.
+            for (let k = 0; k < 6; k++) {
+                const on = Math.floor(time * 6 + k) % 3 === 0;
+
+                s.rect(back - 9, y0 + 12 + k * 30, 4, 4, on ? INK.setALight : INK.setADark);
+                if (on) s.disc(back - 7, y0 + 14 + k * 30, 9, INK.setA, 0.16);
+            }
+        }
+        for (let k = 0; k < 9; k++) drawSaw(s, front - 11, y0 + 8 + k * 21, 11, time * (k % 2 ? -0.7 : 0.7) + k);
+        for (let k = 0; k < 14; k++) {
+            const a = hash(k, 5);
+            const run = (time * (1.8 + a) + a * 7) % 1;
+
+            s.px(front + run * 18, y0 + hash(k, 31) * VIEW_H - run * 8, 0xffffff, 0.9 - run * 0.9);
+        }
+    }
+
+    private _pose(p: Player, carrying: boolean): HeroPose {
         const L = this._look;
         let legs = 4;
         let bob = 0;
@@ -809,16 +1172,7 @@ export class Scene {
 
         const body = L.squash > 0 ? 'squash' : L.stretch > 0 ? 'stretch' : L.blink > 0 ? 'blink' : 'normal';
 
-        return {
-            body,
-            legs,
-            bob,
-            ballX: L.ballX,
-            ballY: Math.min(1, L.ballY),
-            carrying: this.winT < 0,
-            tail: L.tail,
-            flutter: L.flutter,
-        };
+        return { body, legs, bob, ballX: L.ballX, ballY: Math.min(1, L.ballY), carrying, tail: L.tail, flutter: L.flutter, hat: this.hat };
     }
 
     private _drawHero(s: Surface, world: World, time: number): void {
@@ -827,11 +1181,12 @@ export class Scene {
 
         if (st.status === 'dead') return;
 
-        const x = p.x;
-        const y = p.y + MAP_Y;
+        const { x, y } = p;
 
-        this._drawShadow(s, world, x, p.y);
-        drawHero(s, x, y, this._pose(world), p.facing, p.g < 0);
+        this._drawShadow(s, world, p);
+        drawHero(s, x, y, this._pose(p, this.winT < 0 && st.regrow <= 0.12), p.facing, p.g < 0);
+        // A new snowball gathers on his head after a throw.
+        if (this.winT < 0 && st.regrow > 0.12 && st.regrow < 0.4) s.disc(x + 3, p.g > 0 ? y - 3 : y + 11, 1.2, INK.ball);
 
         if (st.inverted) {
             // A small swirl over his head: his feet do not listen.
@@ -847,7 +1202,7 @@ export class Scene {
             const sx = x + 3;
             const sy = y - 4;
             const tx = st.goal.x;
-            const ty = st.goal.y + MAP_Y - 17;
+            const ty = st.goal.y - 17;
             const bx = sx + (tx - sx) * k;
             const by = sy + (ty - sy) * k - Math.sin(k * Math.PI) * 18;
 
@@ -856,19 +1211,73 @@ export class Scene {
         }
     }
 
-    private _drawShadow(s: Surface, world: World, x: number, y: number): void {
-        const p = world.state.player;
+    /** His reflection: the same hero upside down, seen through ice. */
+    private _drawTwin(s: Surface, world: World): void {
+        const p = world.state.twin;
 
+        if (!p || world.state.status === 'dead') return;
+
+        const pose = this._pose(p, this.winT < 0);
+
+        this._drawShadow(s, world, p);
+        drawHero(s, p.x, p.y, pose, p.facing, p.g < 0);
+        drawHero(s, p.x, p.y, pose, p.facing, p.g < 0, { tint: 0x6fd0ff, alpha: 0.42 });
+    }
+
+    /** The echo: a dark shape in his own footsteps, and two eyes. */
+    private _drawEcho(s: Surface, world: World, time: number): void {
+        const e = world.state.echo;
+
+        if (!e) return;
+
+        const facing = e.flags & 1 ? 1 : -1;
+        const upside = (e.flags & 2) !== 0;
+        const moving = Math.abs(e.x - this._echoX) > 0;
+        const fade = Math.min(1, (world.state.trailN - world.level.echoSteps) / 30);
+
+        this._echoX = e.x;
+        s.disc(e.x + 3, e.y + 3, 12 + Math.sin(time * 6), INK.setB, 0.1 * fade);
+        s.disc(e.x + 3, e.y + 3, 8 + Math.sin(time * 6), INK.setB, 0.12 * fade);
+
+        const pose: HeroPose = {
+            body: 'normal',
+            legs: e.flags & 4 ? (moving ? Math.floor(time * 11) % 4 : 4) : 5,
+            bob: 0,
+            ballX: 0,
+            ballY: 0,
+            carrying: true,
+            tail: 2.4,
+            flutter: time * 9,
+        };
+
+        // A lit rim round a dark body: whatever is behind it, it must be seen coming.
+        for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) drawHero(s, e.x + dx, e.y + dy, pose, facing, upside, { tint: INK.setB, alpha: 0.75 * fade });
+        drawHero(s, e.x, e.y, pose, facing, upside, { tint: INK.echo, alpha: 0.96 * fade });
+
+        const ey = upside ? e.y + 6 : e.y + 1;
+        const ex = facing > 0 ? [e.x + 3, e.x + 5] : [e.x, e.x + 2];
+
+        for (const x of ex) {
+            s.px(x, ey, INK.echoEye, fade);
+            s.px(x, ey + 1, INK.echoEye, fade * 0.7);
+        }
+        for (let k = 0; k < 3; k++) {
+            const run = (time * 1.3 + k / 3) % 1;
+
+            s.px(e.x + 3 - facing * run * 9, e.y + 2 + ((k * 3) % 7) - run * 3, INK.setB, (1 - run) * 0.7 * fade);
+        }
+    }
+
+    private _drawShadow(s: Surface, world: World, p: Player): void {
         // Find the floor under him (or the ceiling, upside down) and lay a soft shadow on it.
         for (let d = 0; d < 48; d++) {
-            const yy = p.g > 0 ? y + HERO_H + d : y - 1 - d;
+            const yy = p.g > 0 ? p.y + HERO_H + d : p.y - 1 - d;
 
-            if (world.solidAt(x, p.g > 0 ? yy - HERO_H + 1 : yy, null)) {
+            if (world.solidAt(p.x, p.g > 0 ? yy - HERO_H + 1 : yy, null)) {
                 const k = 1 - d / 48;
                 const w = Math.max(2, Math.round(6 * k));
-                const sy = (p.g > 0 ? yy : yy + 1) + MAP_Y - (p.g > 0 ? 1 : 0);
 
-                s.rect(x + 3 - w / 2, sy + (p.g > 0 ? 1 : -1) * 0, w, 1, INK.shadow, 0.32 * k);
+                s.rect(p.x + 3 - w / 2, (p.g > 0 ? yy : yy + 1) - (p.g > 0 ? 1 : 0), w, 1, INK.shadow, 0.32 * k);
 
                 return;
             }
@@ -879,144 +1288,7 @@ export class Scene {
         for (const q of this.particles) {
             const a = Math.min(1, (q.life / q.max) * 1.6);
 
-            s.rect(Math.round(q.x), Math.round(q.y) + MAP_Y, q.size, q.size, q.colour, a);
-        }
-    }
-}
-
-// --------------------------------------------------------------------------------- tiles
-
-const ICICLE = ['abbbbbbc', '.abbbbc.', '.abbbbc.', '..abbc..', '..abbc..', '...ac...', '...ac...', '...a....'];
-
-interface Shape {
-    up: boolean;
-    down: boolean;
-    left: boolean;
-    right: boolean;
-    depth: number;
-    seed: number;
-    world: number;
-    seam?: boolean;
-    half?: 'left' | 'right';
-}
-
-type Painter = Pick<Surface, 'px'> | Sprite;
-
-function put(t: Painter, x: number, y: number, rgb: number, a: number): void {
-    if (t instanceof Sprite) t.px(x, y, rgb);
-    else t.px(x, y, rgb, a);
-}
-
-/**
- * One block of the world: rock with snow on top, ice, crumbling snow or a fake. Snow sits on
- * whatever is open to the sky, edges catch the light on the left and fall into shade on the right,
- * and rock gets darker the deeper it lies.
- */
-export function paintBlock(t: Painter, x: number, y: number, pal: Palette, kind: 'rock' | 'ice' | 'crumble' | 'fake' | 'crate', sh: Shape, alpha = 1): void {
-    const deep = [pal.rock, blend(pal.rock, pal.rockDeep, 0.3), blend(pal.rock, pal.rockDeep, 0.6), blend(pal.rock, pal.rockDeep, 0.85)][Math.min(3, sh.depth)];
-    const base = kind === 'ice' ? pal.ice : kind === 'crumble' ? blend(pal.rock, pal.rockLight, 0.35) : kind === 'crate' ? 0x5a3f5e : deep;
-    const light = kind === 'ice' ? pal.iceLight : kind === 'crate' ? 0x7a5a72 : pal.rockLight;
-    const dark = kind === 'ice' ? blend(pal.ice, pal.rockDark, 0.45) : kind === 'crate' ? 0x3b2840 : pal.rockDark;
-
-    for (let yy = 0; yy < 8; yy++) {
-        for (let xx = 0; xx < 8; xx++) {
-            if (sh.half === 'left' && xx > 3) continue;
-            if (sh.half === 'right' && xx < 4) continue;
-
-            let c = base;
-
-            // Rounded outer corners.
-            if (!sh.up && !sh.left && xx === 0 && yy === 0) continue;
-            if (!sh.up && !sh.right && xx === 7 && yy === 0) continue;
-            if (!sh.down && !sh.left && xx === 0 && yy === 7) continue;
-            if (!sh.down && !sh.right && xx === 7 && yy === 7) continue;
-
-            if (!sh.left && xx === 0) c = light;
-            if (!sh.right && xx === 7) c = dark;
-            if (!sh.down && yy === 7) c = dark;
-            if (sh.seam && ((!sh.left && xx === 0) || (!sh.right && xx === 7))) c = blend(c, pal.rockDeep, 0.5);
-
-            if (kind === 'ice') {
-                if ((xx + yy * 2 + Math.floor(sh.seed * 8)) % 9 === 0) c = light;
-            } else if (kind === 'crate') {
-                if (yy === 3 || yy === 4) c = blend(base, dark, 0.4);
-                if (xx === 1 || xx === 6) c = light;
-            } else {
-                // Strata: short darker seams at two heights, offset in every block, and grit.
-                const n = hash(xx, yy, Math.floor(sh.seed * 1e6));
-                const seamRow = yy === 4 || (sh.depth > 0 && yy === 1);
-                const seamFrom = Math.floor(sh.seed * 5);
-
-                if (seamRow && xx >= seamFrom && xx < seamFrom + 3 + (yy % 2)) c = blend(c, dark, 0.55);
-                else if (n < 0.06 && xx > 0 && xx < 7) c = blend(c, light, 0.45);
-                else if (n > 0.94 && yy > 2) c = blend(c, dark, 0.5);
-            }
-            if (kind === 'crumble' && ((xx === 5 && yy === 2) || (xx === 4 && yy === 3) || (xx === 4 && yy === 4) || (xx === 3 && yy === 5) || (xx === 3 && yy === 6) || (xx === 2 && yy === 6))) c = blend(dark, pal.rockDeep, 0.5);
-
-            put(t, x + xx, y + yy, c, alpha);
-        }
-    }
-
-    if (!sh.up) {
-        // Snow: two pixels thick, a ragged shaded edge, now and then a drip.
-        for (let xx = 0; xx < 8; xx++) {
-            if (sh.half === 'left' && xx > 3) continue;
-            if (sh.half === 'right' && xx < 4) continue;
-
-            const n = hash(xx, Math.floor(sh.seed * 977), 3);
-            const edgeL = !sh.left && xx === 0;
-            const edgeR = !sh.right && xx === 7;
-            const top = kind === 'ice' ? pal.iceLight : pal.snow;
-
-            if (!(edgeL || edgeR)) put(t, x + xx, y, top, alpha);
-            put(t, x + xx, y + 1, top, alpha);
-            if (n > 0.35 || edgeL) put(t, x + xx, y + 2, kind === 'ice' ? pal.ice : pal.snowShade, alpha);
-            if (n > 0.86 && !edgeR && kind !== 'ice') put(t, x + xx, y + 3, pal.snowShade, alpha);
-        }
-        if (kind === 'fake') put(t, x + 3, y + 1, pal.snowShade, alpha);
-    }
-    if (!sh.down && sh.world > 0 && kind === 'rock' && sh.seed > 0.55) {
-        // Icicles under ledges in the cold worlds.
-        const ix = 1 + Math.floor(sh.seed * 6);
-
-        put(t, x + ix, y + 8, pal.iceLight, alpha);
-        if (sh.seed > 0.75) put(t, x + ix, y + 9, pal.ice, alpha);
-    }
-}
-
-/** Spikes: two teeth to a tile, lit on one side. `out` slides them in and out of their tile. */
-export function paintSpike(t: Painter, x: number, y: number, cell: Cell, out: number): void {
-    const teeth = ['.#...#..', '.#...#..', '###.###.', '###.###.', '########'];
-    const shift = Math.round((1 - out) * 8);
-
-    for (let r = 0; r < 5; r++) {
-        for (let c = 0; c < 8; c++) {
-            if (teeth[r][c] !== '#') continue;
-
-            const colour = r === 4 ? INK.spikeDark : c === 0 || c === 4 || (r < 2 && (c === 1 || c === 5)) ? INK.spikeLight : INK.spike;
-            let px: number;
-            let py: number;
-
-            switch (cell) {
-                case Cell.SpikeUp:
-                    px = c;
-                    py = 3 + r + shift;
-                    break;
-                case Cell.SpikeDown:
-                    px = 7 - c;
-                    py = 4 - r - shift;
-                    break;
-                case Cell.SpikeLeft:
-                    px = 3 + r + shift;
-                    py = c;
-                    break;
-                default:
-                    px = 4 - r - shift;
-                    py = 7 - c;
-                    break;
-            }
-            if (px < 0 || px > 7 || py < 0 || py > 7) continue;
-            put(t, x + px, y + py, colour, 1);
+            s.rect(Math.round(q.x), Math.round(q.y), q.size, q.size, q.colour, a);
         }
     }
 }

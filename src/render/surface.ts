@@ -5,6 +5,9 @@
  */
 export class Surface {
     public readonly data: Uint32Array;
+    /** Everything is drawn shifted by this much: the camera, for whatever belongs to the level. */
+    public ox = 0;
+    public oy = 0;
 
     constructor(
         public readonly w: number,
@@ -17,9 +20,19 @@ export class Surface {
         this.data.fill(pack(rgb));
     }
 
+    public shift(ox: number, oy: number): void {
+        this.ox = ox;
+        this.oy = oy;
+    }
+
+    /** Whether any of the box (as drawn, shift included) is in the picture. */
+    public shows(x: number, y: number, w: number, h: number): boolean {
+        return x + this.ox < this.w && x + w + this.ox > 0 && y + this.oy < this.h && y + h + this.oy > 0;
+    }
+
     public px(x: number, y: number, rgb: number, a = 1): void {
-        x |= 0;
-        y |= 0;
+        x = Math.floor(x + this.ox);
+        y = Math.floor(y + this.oy);
         if (x < 0 || y < 0 || x >= this.w || y >= this.h || a <= 0) return;
 
         const i = y * this.w + x;
@@ -28,8 +41,8 @@ export class Surface {
     }
 
     public rect(x: number, y: number, w: number, h: number, rgb: number, a = 1): void {
-        let x0 = Math.round(x);
-        let y0 = Math.round(y);
+        let x0 = Math.round(x) + this.ox;
+        let y0 = Math.round(y) + this.oy;
         let x1 = x0 + Math.round(w);
         let y1 = y0 + Math.round(h);
 
@@ -61,6 +74,7 @@ export class Surface {
     public disc(cx: number, cy: number, r: number, rgb: number, a = 1): void {
         const r2 = r * r;
 
+        if (!this.shows(cx - r - 1, cy - r - 1, r * 2 + 2, r * 2 + 2)) return;
         for (let y = Math.floor(cy - r); y <= Math.ceil(cy + r); y++) {
             for (let x = Math.floor(cx - r); x <= Math.ceil(cx + r); x++) {
                 const dx = x + 0.5 - cx;
@@ -144,7 +158,7 @@ export function pack(rgb: number): number {
     return (0xff000000 | ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff)) >>> 0;
 }
 
-function mix(under: number, rgb: number, a: number): number {
+export function mix(under: number, rgb: number, a: number): number {
     const r0 = under & 0xff;
     const g0 = (under >> 8) & 0xff;
     const b0 = (under >> 16) & 0xff;

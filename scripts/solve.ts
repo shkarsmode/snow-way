@@ -1,203 +1,193 @@
-// Proves every level can be beaten, by searching for a run with the real physics:
-// node scripts/run.mjs scripts/solve.ts [level numbers...]
-// Decisions every 0.05 s (6 steps), a beam of the most promising runs, steered through each
-// level's route points. Writes the runs found to .verify/solutions.json.
+// Proves every level can be beaten, from its start and from every lantern in it, by searching
+// for a run with the real physics: node scripts/run.mjs scripts/solve.ts [level numbers...]
+// The runs found go to .verify/solutions.json. Options: --quick and --wide (a smaller, a bigger
+// search), --whole (from the start only), --flake (by way of the golden snowflake), --coarse
+// (decisions of a tenth of a second: a level that passes leaves room for human hands), --log.
+import { availableParallelism } from 'node:os';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { COLS, HERO_H, HERO_W, MAP_H, PHYS, ROWS, TILE } from '../src/sim/consts';
+import { isMainThread, parentPort, Worker } from 'node:worker_threads';
 import { LEVELS } from '../src/sim/levels';
-import { Cell, compile, World } from '../src/sim/world';
+import { compile, World, type Checkpoint } from '../src/sim/world';
+import type { RoutePoint, Spot } from '../src/sim/defs';
+import { inputAt, MACRO, type Run, type Solution } from './lib/acts';
+import { search } from './lib/search';
 
-const MACRO = 6;
-const ACTIONS = [
-    { h: 1, j: false },
-    { h: 1, j: true },
-    { h: 0, j: false },
-    { h: 0, j: true },
-    { h: -1, j: false },
-    { h: -1, j: true },
-] as const;
-
-interface Node {
-    readonly w: World;
-    readonly held: boolean;
-    readonly wp: number;
-    readonly score: number;
-    readonly parent: Node | null;
-    readonly action: number;
-}
-
-export interface Solution {
+interface Task {
     readonly level: number;
-    readonly actions: number[];
-    readonly seconds: number;
+    readonly wide: boolean;
+    readonly quick: boolean;
+    readonly whole: boolean;
+    readonly flake: boolean;
+    readonly coarse: boolean;
+    readonly log: boolean;
 }
 
-function key(n: Node): string {
-    const s = n.w.state;
-    const p = s.player;
-    const objs = s.objs.map((o) => `${o.fired ? 1 : 0}${o.x >> 2},${o.y >> 2}`).join(';');
-    let crumbled = 0;
-
-    for (const t of s.crumble) if (t >= 0) crumbled++;
-
-    return `${n.wp}|${p.x >> 1},${p.y >> 1}|${Math.round(p.vx / 25)},${Math.round(p.vy / 45)}|${p.g}${p.grounded ? 1 : 0}${s.inverted ? 1 : 0}|${objs}|${crumbled}|${s.goal ? Math.round(s.goal.x) : 0}`;
+interface Answer {
+    readonly level: number;
+    readonly solution: Solution | null;
+    readonly notes: string[];
+    readonly ms: number;
 }
 
-/**
- * Where a hero in the air is heading, by plain ballistics: false if he lands on something,
- * true if he falls into spikes or out of the level first. Air control can still save him, so
- * this only lowers a run's score, it never throws it away.
- */
-function doomed(w: World): boolean {
-    const p = w.state.player;
+const FILE = '.verify/solutions.json';
 
-    if (p.grounded) return false;
+/** Ways to the snowflake that are more than one more point on the usual way. */
+const FLAKE_WAYS: Readonly<Record<number, readonly RoutePoint[]>> = {
+    19: [[19, 58], { at: [30, 48], stand: true, near: 2 }, [30, 47], [24, 59], [19, 58], [20, 45], [20, 37], [29, 36], [23, 33], [17, 30], [6, 28], [16, 28], [16, 20], [16, 14], [26, 13], [33, 12], [32, 8], [28, 8], [21, 5], [10, 4]],
+    23: [[12, 15], [18, 15], [24, 15], { at: [40, 15], toggled: true }, [26, 15], [22, 15], [17, 15], [12, 14], { at: [9, 12], stand: true }, [9, 10], [16, 14], [20, 13], [25, 11], [36, 11], [47, 15], [57, 14], [61, 6], [67, 9], [69, 12], [67, 15], [83, 15], [73, 14], [71, 12], [67, 9]],
+    25: [[6, 18], [11, 5], [20, 18], [15, 19], [34, 18], [31, 19], [22, 9], [24, 9], [33, 9], [43, 9], [49, 6], [51, 9], { at: [51, 9], toggled: true, near: 3 }, [55, 6], [57, 9], [61, 6], [63, 9], [71, 9]],
+    32: [[13, 6], [18, 15], [23, 6], [28, 15], [35, 6], [46, 15], [54, 15], [63, 13], [68, 14], [74, 13], [82, 12], [82, 6], [78, 8], { at: [77, 9], toggled: true }, [84, 14], [90, 15], [99, 14], [105, 14], [115, 6], [122, 15]],
+};
 
-    const g = p.g;
-    let x = p.x;
-    let y = p.y;
-    let vy = p.vy;
+/** What the lantern remembered in the run that was found before. */
+function litIn(actions: readonly number[], level: number, lantern: number): Checkpoint | null {
+    const w = World.create(compile(LEVELS[level], level), 0);
 
-    for (let t = 0; t < 1.2; t += 1 / 60) {
-        vy += g * PHYS.gravityDown / 60;
-        if (vy * g > PHYS.maxFall) vy = g * PHYS.maxFall;
-        x += p.vx / 60;
-        y += vy / 60;
-        if (y > MAP_H + 8 || y + HERO_H < -8) return true;
-        if (vy * g > 0 && w.solidAt(Math.round(x), Math.round(y) + g, null)) return false;
-
-        const c0 = Math.max(0, Math.floor(x / TILE));
-        const c1 = Math.min(COLS - 1, Math.floor((x + HERO_W - 1) / TILE));
-        const r0 = Math.max(0, Math.floor(y / TILE));
-        const r1 = Math.min(ROWS - 1, Math.floor((y + HERO_H - 1) / TILE));
-
-        for (let r = r0; r <= r1; r++) {
-            for (let c = c0; c <= c1; c++) {
-                const cell = w.level.cells[r * COLS + c];
-
-                if (cell >= Cell.SpikeUp && cell <= Cell.SpikeRight) return true;
-            }
-        }
-    }
-
-    return false;
-}
-
-function solve(index: number, deaths = 0, width = 260, limit = 60): Solution | null {
-    const level = compile(LEVELS[index], index);
-    const route = (LEVELS[index].route ?? []).map(([c, r]): [number, number] => [c * TILE + 4, r * TILE + 4]);
-    let beam: Node[] = [{ w: World.create(level, deaths), held: false, wp: 0, score: 0, parent: null, action: -1 }];
-
-    for (let depth = 0; depth < (limit * 120) / MACRO; depth++) {
-        const next: Node[] = [];
-
-        for (const node of beam) {
-            for (let a = 0; a < ACTIONS.length; a++) {
-                const act = ACTIONS[a];
-                const w = node.w.clone();
-                let dead = false;
-                let wp = node.wp;
-
-                for (let k = 0; k < MACRO; k++) {
-                    w.step({ h: act.h, jump: act.j, jumpPressed: act.j && !node.held && k === 0 });
-                    w.events.length = 0;
-
-                    // A route point counts when the hero passes it at any step, not only at the end.
-                    const q = w.state.player;
-
-                    while (wp < route.length && Math.hypot(q.x + HERO_W / 2 - route[wp][0], q.y + HERO_H / 2 - route[wp][1]) < 9) wp++;
-                    if (w.state.status === 'dead') {
-                        dead = true;
-                        break;
-                    }
-                    if (w.state.status === 'won') {
-                        const actions: number[] = [a];
-
-                        for (let n: Node | null = node; n && n.action >= 0; n = n.parent) actions.push(n.action);
-                        actions.reverse();
-
-                        return { level: index, actions, seconds: w.state.t };
-                    }
-                }
-                if (dead) continue;
-
-                const p = w.state.player;
-                const cx = p.x + HERO_W / 2;
-                const cy = p.y + HERO_H / 2;
-
-                const g = w.state.goal;
-                const target = wp < route.length ? route[wp] : g ? [g.x, g.y - 6] : [cx, cy];
-                const score = wp * 10000 - Math.hypot(cx - target[0], (cy - target[1]) * 1.4) - (doomed(w) ? 4000 : 0);
-
-                next.push({ w, held: act.j, wp, score, parent: node, action: a });
-            }
-        }
-        if (!next.length) return null;
-        if (process.env.SOLVE_DEBUG && depth % 10 === 0) {
-            const best = next.reduce((a, b) => (b.score > a.score ? b : a));
-            const p = best.w.state.player;
-            const maxWp = Math.max(...next.map((n) => n.wp));
-
-            console.log(`  t=${(depth * MACRO / 120).toFixed(2)} beam=${beam.length} next=${next.length} maxWp=${maxWp} best wp=${best.wp} at ${p.x},${p.y} g=${p.g} gr=${p.grounded ? 1 : 0}`);
-            if (process.env.SOLVE_DUMP && depth === Number(process.env.SOLVE_DUMP)) {
-                const actions: number[] = [];
-
-                for (let n: Node | null = best; n && n.action >= 0; n = n.parent) actions.push(n.action);
-                console.log('ACTIONS ' + JSON.stringify(actions.reverse()));
-            }
-        }
-        next.sort((x, y) => y.score - x.score);
-
-        // Half the beam is kept for runs standing on something: runs in the air can look
-        // closer and still be doomed, and they must not crowd out the ones waiting safely.
-        const seen = new Set<string>();
-        const grounded: Node[] = [];
-        const rest: Node[] = [];
-
-        for (const n of next) {
-            const k = key(n);
-
-            if (seen.has(k)) continue;
-            seen.add(k);
-            (n.w.state.player.grounded ? grounded : rest).push(n);
-        }
-        beam = grounded.slice(0, width / 2);
-        for (const n of [...rest, ...grounded.slice(width / 2)].sort((x, y) => y.score - x.score)) {
-            if (beam.length >= width) break;
-            beam.push(n);
-        }
+    for (let n = 0; n < actions.length * MACRO; n++) {
+        w.step(inputAt(actions, n));
+        w.events.length = 0;
+        if (w.state.checkpoint?.lantern === lantern) return w.state.checkpoint;
     }
 
     return null;
 }
 
-const wanted = process.argv.slice(2).map((v) => Number(v) - 1);
-const levels = wanted.length ? wanted : LEVELS.map((_, i) => i);
+/** The golden snowflake as one more route point, where it is the least out of the way. */
+function byFlake(task: Task, t0: number): Answer {
+    const def = LEVELS[task.level];
+    const flake = compile(def, task.level).flake;
+    const notes: string[] = [];
 
-mkdirSync('.verify', { recursive: true });
+    if (!flake) return { level: task.level, solution: null, notes: ['NO RUN, there is no snowflake'], ms: Date.now() - t0 };
 
-let stored: Record<string, Solution> = {};
+    const own = FLAKE_WAYS[task.level + 1];
+    const route = own ?? def.route ?? [];
+    const { lanterns } = compile(def, task.level);
+    const stored = (JSON.parse(readFileSync(FILE, 'utf8')) as Record<string, Solution>)[String(task.level)];
+    const at = (k: number): Spot => {
+        const p = k < 0 ? null : route[k];
 
-try {
-    stored = JSON.parse(readFileSync('.verify/solutions.json', 'utf8')) as Record<string, Solution>;
-} catch {
-    stored = {};
-}
+        return !p ? flake : Array.isArray(p) ? (p as Spot) : (p as Exclude<RoutePoint, Spot>).at;
+    };
+    const far = (a: Spot, b: Spot): number => Math.hypot(a[0] - b[0], a[1] - b[1]);
+    const places = Array.from({ length: route.length + 1 }, (_: unknown, k: number): { k: number; way: number } => ({
+        k,
+        way: far(at(k - 1), flake) + (k < route.length ? far(flake, at(k)) - far(at(k - 1), at(k)) : 0),
+    })).sort((a, b): number => a.way - b.way);
 
-let failed = 0;
+    for (const { k } of own ? [{ k: 0 }] : places.slice(0, 4)) {
+        const level = compile({ ...def, route: own ?? [...route.slice(0, k), flake, ...route.slice(k)] }, task.level);
+        let from: Checkpoint | null = null;
 
-for (const i of levels) {
-    const t0 = Date.now();
-    const sol = solve(i);
-    const ms = Date.now() - t0;
+        // From the last lantern before it: the way up to there is known to be good.
+        for (let q = k - 1; q >= 0 && !from && stored; q--) {
+            const lamp = lanterns.findIndex((l): boolean => l.c === at(q)[0] && l.r === at(q)[1]);
 
-    if (sol) {
-        stored[String(i)] = sol;
-        console.log(`${String(i + 1).padStart(2)} ${LEVELS[i].name.padEnd(14)} beaten in ${sol.seconds.toFixed(2)} s (par ${LEVELS[i].par}), search ${ms} ms`);
-    } else {
-        failed++;
-        console.log(`${String(i + 1).padStart(2)} ${LEVELS[i].name.padEnd(14)} NO RUN FOUND, search ${ms} ms`);
+            if (lamp >= 0) from = litIn(stored.actions, task.level, lamp);
+        }
+
+        const run = search(level, { width: task.wide ? 900 : 300, from, limit: 150, patience: 9, stuck: (line: string): void => void notes.push(`by point ${k}: ${line}`) });
+
+        if (run) return { level: task.level, solution: { level: task.level, actions: run.actions, seconds: run.seconds, lanterns: [] }, notes: [], ms: Date.now() - t0 };
     }
+
+    return { level: task.level, solution: null, notes: [...notes, 'NO RUN by way of the snowflake'], ms: Date.now() - t0 };
 }
-writeFileSync('.verify/solutions.json', JSON.stringify(stored));
-if (failed) process.exitCode = 1;
+
+function work(task: Task): Answer {
+    const t0 = Date.now();
+
+    if (task.flake) return byFlake(task, t0);
+
+    const level = compile(LEVELS[task.level], task.level);
+    const macro = task.coarse ? MACRO * 2 : MACRO;
+    const width = task.wide ? 900 : task.quick ? 150 : 300;
+    const notes: string[] = [];
+    const log = task.log ? (line: string): void => void notes.push(line) : undefined;
+    const whole = search(level, { width, log, macro, limit: 150, stuck: (line: string): void => void notes.push(`NO RUN, ${line}`) });
+
+    if (!whole) return { level: task.level, solution: null, notes, ms: Date.now() - t0 };
+
+    const lanterns: Run[] = [];
+
+    if (!task.whole) whole.checkpoints.forEach((from: Checkpoint): void => {
+        const run = search(level, { width, from, macro, limit: 120, stuck: (line: string): void => void notes.push(`NO RUN from lantern ${from.lantern}, ${line}`) });
+
+        if (run) lanterns.push({ from: from.lantern, actions: run.actions, seconds: run.seconds });
+    });
+
+    const missed = level.lanterns.map((_: unknown, k: number): number => k).filter((k: number): boolean => !whole.checkpoints.some((c: Checkpoint): boolean => c.lantern === k));
+
+    if (missed.length) notes.push(`lanterns not on the way: ${missed.join(', ')}`);
+
+    return { level: task.level, solution: { level: task.level, actions: whole.actions, seconds: whole.seconds, lanterns }, notes, ms: Date.now() - t0 };
+}
+
+async function main(): Promise<void> {
+    const args = process.argv.slice(2);
+    const wide = args.includes('--wide');
+    const quick = args.includes('--quick');
+    const whole = args.includes('--whole');
+    const flake = args.includes('--flake');
+    const coarse = args.includes('--coarse');
+    const log = args.includes('--log');
+    const wanted = args.filter((v: string): boolean => /^\d+$/.test(v)).map((v: string): number => Number(v) - 1);
+    const queue: Task[] = (wanted.length ? wanted : LEVELS.map((_: unknown, i: number): number => i)).map((level: number): Task => ({ level, wide, quick, whole, flake, coarse, log }));
+    const answers: Answer[] = [];
+
+    mkdirSync('.verify', { recursive: true });
+
+    let stored: Record<string, Solution> = {};
+
+    try {
+        stored = JSON.parse(readFileSync(FILE, 'utf8')) as Record<string, Solution>;
+    } catch {
+        stored = {};
+    }
+
+    // The long ones first, so that nobody waits for them at the end.
+    queue.sort((a: Task, b: Task): number => LEVELS[b.level].map[0].length * LEVELS[b.level].map.length - LEVELS[a.level].map[0].length * LEVELS[a.level].map.length);
+    await Promise.all(
+        Array.from({ length: Math.min(queue.length, 12, Math.max(1, availableParallelism() - 4)) }, async (): Promise<void> => {
+            const worker = new Worker(new URL(import.meta.url));
+
+            for (let task = queue.shift(); task; task = queue.shift()) {
+                const sent = task;
+
+                answers.push(
+                    await new Promise<Answer>((resolve, reject): void => {
+                        worker.once('message', resolve);
+                        worker.once('error', reject);
+                        worker.postMessage(sent);
+                    }),
+                );
+            }
+            await worker.terminate();
+        }),
+    );
+    answers.sort((a: Answer, b: Answer): number => a.level - b.level);
+
+    let failed = 0;
+
+    for (const a of answers) {
+        const name = `${String(a.level + 1).padStart(2)} ${LEVELS[a.level].name.padEnd(16)}`;
+
+        if (a.solution) {
+            stored[String(a.level)] = a.solution;
+
+            const legs = a.solution.lanterns.map((r: Run): string => r.seconds.toFixed(1)).join(', ');
+
+            console.log(`${name} ${a.solution.seconds.toFixed(2)} s, par ${LEVELS[a.level].par}${legs ? `, from the lanterns ${legs}` : ''} (${(a.ms / 1000).toFixed(1)} s)`);
+        } else console.log(`${name} (${(a.ms / 1000).toFixed(1)} s)`);
+        for (const n of a.notes) {
+            console.log(`   ${n}`);
+            if (n.startsWith('NO RUN') || n.startsWith('lanterns')) failed++;
+        }
+    }
+    // The other two are only checks: the runs kept are the plain ones.
+    if (!flake && !coarse) writeFileSync(FILE, JSON.stringify(stored));
+    if (failed) process.exitCode = 1;
+}
+
+if (isMainThread) await main();
+else parentPort?.on('message', (task: Task): void => parentPort?.postMessage(work(task)));

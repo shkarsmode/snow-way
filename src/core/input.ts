@@ -2,7 +2,7 @@
  * Every way to play, read as one set of buttons: keyboard, gamepad and the touch pad drawn on
  * phones. A press is remembered until something reads it, so a tap between two frames counts.
  */
-export type Button = 'left' | 'right' | 'up' | 'down' | 'jump' | 'confirm' | 'back' | 'pause' | 'restart';
+export type Button = 'left' | 'right' | 'up' | 'down' | 'jump' | 'throw' | 'confirm' | 'back' | 'pause' | 'restart';
 
 const KEYS: Readonly<Record<string, Button[]>> = {
     ArrowLeft: ['left'],
@@ -15,8 +15,9 @@ const KEYS: Readonly<Record<string, Button[]>> = {
     KeyS: ['down'],
     Space: ['jump', 'confirm'],
     KeyZ: ['jump'],
-    KeyK: ['jump'],
     KeyC: ['jump'],
+    KeyX: ['throw'],
+    KeyK: ['throw'],
     Enter: ['confirm'],
     NumpadEnter: ['confirm'],
     Escape: ['back', 'pause'],
@@ -25,12 +26,13 @@ const KEYS: Readonly<Record<string, Button[]>> = {
     KeyR: ['restart'],
 };
 
-/** Standard gamepad layout: A jumps and confirms, B goes back, Start pauses, Select restarts. */
+/** Standard gamepad layout: A jumps and confirms, X throws, B goes back, Start pauses, Select restarts. */
 const PAD: Readonly<Record<number, Button[]>> = {
     0: ['jump', 'confirm'],
     1: ['back'],
-    2: ['jump'],
+    2: ['throw'],
     3: ['restart'],
+    5: ['throw'],
     8: ['restart'],
     9: ['pause'],
     12: ['up'],

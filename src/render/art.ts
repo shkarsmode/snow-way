@@ -65,8 +65,8 @@ export class Sprite {
             // The common case, a plain stamp: copy whole pixels, skip the holes.
             const src = this._pack();
             const dst = s.data;
-            const x0 = Math.round(x) - ax;
-            const y0 = Math.round(y) - ay;
+            const x0 = Math.round(x) - ax + s.ox;
+            const y0 = Math.round(y) - ay + s.oy;
 
             for (let ly = Math.max(0, -y0); ly < this.h && y0 + ly < s.h; ly++) {
                 const srow = ly * this.w;
@@ -129,6 +129,8 @@ const HERO_COLOURS: Readonly<Record<string, number>> = {
     t: INK.scarfShade,
     w: INK.ball,
     z: INK.ballShade,
+    H: INK.hatLight,
+    h: INK.hat,
 };
 
 /**
@@ -144,6 +146,7 @@ const BODY = {
 } as const;
 
 const BALL = ['.ww.', 'wwww', 'wwwz', '.zz.'];
+const HAT = ['.Hhhh.', '.Hhhh.', '.ssss.', 'Hhhhhh'];
 
 /** Everything about how the hero looks this frame. */
 export interface HeroPose {
@@ -157,6 +160,8 @@ export interface HeroPose {
     /** Scarf tail: how far it streams back (0..3) and its flutter. */
     readonly tail: number;
     readonly flutter: number;
+    /** The snowman's hat, for whoever has been through it all. */
+    readonly hat?: boolean;
 }
 
 const HERO_SPRITE = new Sprite(14, 18);
@@ -244,7 +249,8 @@ export function drawHero(
         const top = body.y - bob - 4;
 
         sp.rows(BALL, 5 + Math.round(pose.ballX), top + Math.round(pose.ballY), HERO_COLOURS);
-    }
+        if (pose.hat) sp.rows(HAT, 4 + Math.round(pose.ballX), Math.max(0, top + Math.round(pose.ballY) - 3), HERO_COLOURS);
+    } else if (pose.hat) sp.rows(HAT, 4, body.y - bob - 3, HERO_COLOURS);
 
     sp.blit(s, x, y, { ...HERO_ANCHOR, flipX: facing < 0, flipY: upsideDown, alpha: o.alpha, tint: o.tint });
 }
@@ -302,6 +308,64 @@ export function drawSnowman(s: Surface, x: number, y: number, o: { head?: boolea
 }
 
 export const SNOWMAN_HEIGHT = SNOWMAN.length;
+
+/** The top hat by itself, its brim resting on `y`. */
+export function drawHat(s: Surface, cx: number, y: number): void {
+    stamp(s, HEAD.slice(0, 4), Math.round(cx) - 6, Math.round(y) - 3, SNOWMAN_COLOURS);
+}
+
+/** The head by itself, turned by `turn` radians as it rolls. */
+export function drawHead(s: Surface, cx: number, cy: number, turn: number): void {
+    const at = (r: number, a: number, rgb: number): void => s.px(cx + Math.cos(a + turn) * r, cy + Math.sin(a + turn) * r, rgb);
+
+    s.disc(cx, cy, 3.4, INK.ballShade);
+    s.disc(cx - 0.4, cy - 0.5, 2.9, INK.ball);
+    at(1.6, -1.9, INK.coal);
+    at(1.8, -0.9, INK.coal);
+    at(3, 0.15, INK.carrot);
+    at(4, 0.15, INK.carrot);
+}
+
+const WHOLE = new Sprite(13, 16);
+
+/** The snowman in the sun: `k` is 0 for a proud one and 1 for a puddle. The hat is drawn apart. */
+export function drawMelting(s: Surface, x: number, y: number, k: number): number {
+    if (WHOLE.data[8 * 13 + 6] < 0) {
+        WHOLE.clear();
+        WHOLE.rows(SNOWMAN, 0, 3, SNOWMAN_COLOURS);
+        WHOLE.rows(HEAD.slice(4), 0, 0, SNOWMAN_COLOURS);
+    }
+
+    const h = Math.round(16 * (1 - k * 0.94));
+    const spread = 1 + k * 0.8;
+    const pool = Math.round(k * 17);
+
+    if (pool > 1) {
+        s.rect(x - pool, y - 1, pool * 2, 1, 0xd8f5ff);
+        s.rect(x - pool + 2, y - 2, pool * 2 - 5, 1, 0xf6fbff, 0.8);
+    }
+    for (let r = 0; r < h; r++) {
+        const from = Math.min(15, Math.floor(((r + 0.5) * 16) / h));
+        // The lower it is, the wider it runs.
+        const wide = 1 + (spread - 1) * (r / Math.max(1, h));
+
+        for (let c = -11; c <= 11; c++) {
+            const lc = Math.floor(6.5 + c / wide);
+            const rgb = lc >= 0 && lc < 13 ? WHOLE.data[from * 13 + lc] : -1;
+
+            if (rgb >= 0) s.px(x + c, y - h + r, rgb);
+        }
+    }
+    if (k > 0.9) {
+        s.px(x - 5, y - 2, INK.coal);
+        s.px(x + 3, y - 2, INK.coal);
+        s.rect(x + 7, y - 2, 3, 1, INK.carrot);
+        s.rect(x - 13, y - 2, 4, 1, INK.twig);
+    }
+
+    // Where the hat rests.
+    return y - h;
+}
 
 // --------------------------------------------------------------------------------- small things
 

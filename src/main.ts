@@ -1,5 +1,5 @@
 import { Audio } from './core/audio';
-import { Input } from './core/input';
+import { Input, type Button } from './core/input';
 import { App } from './game/app';
 import { VIEW_H, VIEW_W } from './sim/consts';
 
@@ -66,6 +66,7 @@ window.addEventListener('keydown', (e: KeyboardEvent): void => {
     if (e.code === 'KeyM' && !e.repeat) {
         app.save.settings.music = !app.save.settings.music;
         audio.setMusic(app.save.settings.music);
+        app.keep();
     }
     if (input.keyDown(e.code)) e.preventDefault();
 });
@@ -78,9 +79,9 @@ document.addEventListener('visibilitychange', (): void => {
 
 // ----------------------------------------------------------------------------- mouse and touch
 
-const fingers = new Map<number, string>();
+const fingers = new Map<number, Button>();
 
-function padButton(x: number, y: number): string | null {
+function padButton(x: number, y: number): Button | null {
     const hit = app.touchPad().find((b) => x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h);
 
     return hit ? hit.button : null;
@@ -100,7 +101,7 @@ canvas.addEventListener('pointerdown', (e: PointerEvent): void => {
 
         if (b) {
             fingers.set(e.pointerId, b);
-            input.touchDown(e.pointerId, b as Parameters<Input['touchDown']>[1]);
+            input.touchDown(e.pointerId, b);
 
             return;
         }
@@ -118,7 +119,7 @@ canvas.addEventListener('pointermove', (e: PointerEvent): void => {
         if (b && b !== fingers.get(e.pointerId)) {
             input.touchUp(e.pointerId);
             fingers.set(e.pointerId, b);
-            input.touchDown(e.pointerId, b as Parameters<Input['touchDown']>[1]);
+            input.touchDown(e.pointerId, b);
         }
 
         return;
@@ -137,6 +138,20 @@ canvas.addEventListener('pointerup', lift);
 canvas.addEventListener('pointercancel', lift);
 canvas.addEventListener('contextmenu', (e: Event): void => e.preventDefault());
 
+/** A trackpad sends dozens of these for one push: one turn at a time. */
+let wheeled = 0;
+
+canvas.addEventListener(
+    'wheel',
+    (e: WheelEvent): void => {
+        e.preventDefault();
+        if (Math.abs(e.deltaY) < 8 || e.timeStamp - wheeled < 220) return;
+        wheeled = e.timeStamp;
+        app.wheel(e.deltaY > 0 ? 1 : -1);
+    },
+    { passive: false },
+);
+
 // ----------------------------------------------------------------------------- the loop
 
 let last = performance.now();
@@ -147,6 +162,7 @@ function tick(now: number): void {
     last = now;
     app.update(dt);
     app.draw();
+    if (canvas.style.cursor !== app.cursor) canvas.style.cursor = app.cursor;
     pixels.set(app.surface.data);
     frameCtx.putImageData(image, 0, 0);
     ctx.fillStyle = '#120c2a';

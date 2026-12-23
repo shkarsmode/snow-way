@@ -2,13 +2,14 @@
 export const VIEW_W = 320;
 export const VIEW_H = 180;
 
-/** A level is a grid of 40 x 22 tiles of 8 px, drawn 2 px from the top of the picture. */
+/**
+ * Tiles are 8 px. A level is at least one screen, 40 x 22 tiles, and may be wider or taller:
+ * the camera follows. A single screen sits 2 px from the top of the picture.
+ */
 export const TILE = 8;
-export const COLS = 40;
-export const ROWS = 22;
-export const MAP_W = COLS * TILE;
-export const MAP_H = ROWS * TILE;
-export const MAP_Y = (VIEW_H - MAP_H) / 2;
+export const SCREEN_COLS = 40;
+export const SCREEN_ROWS = 22;
+export const EDGE_Y = (VIEW_H - SCREEN_ROWS * TILE) / 2;
 
 /** The simulation runs at a fixed 120 steps a second, so every run of a level is the same. */
 export const STEP = 1 / 120;
@@ -45,3 +46,10 @@ export const PHYS = {
 export const CRUMBLE_SHAKE = 0.24;
 /** A spike that comes out of the ground needs this long; it only hurts once it is mostly out. */
 export const SPIKE_RISE = 0.06;
+
+/** The thrown snowball: up and forward, a little of the hero's own speed, then a short arc. */
+export const THROW = { vx: 175, vy: 95, gravity: 520, radius: 2.5, regrow: 0.6 } as const;
+/** Conveyor belts carry whoever stands on them this fast. */
+export const BELT_SPEED = 52;
+/** A cannon hit by a snowball stays quiet for this long. */
+export const JAM_TIME = 4;

@@ -75,6 +75,8 @@ const GLYPHS: Readonly<Record<string, readonly string[]>> = {
 export interface TextStyle {
     readonly scale?: number;
     readonly shadow?: number | null;
+    /** A thin rim all round, for small words over a busy picture. */
+    readonly outline?: number | null;
     readonly align?: 'left' | 'center' | 'right';
     readonly alpha?: number;
     /** Lifts each letter by this many pixels at its own phase: a little wave. */
@@ -96,6 +98,31 @@ export function textWidth(text: string, scale = 1): number {
 
 export const TEXT_H = 5;
 
+const liftOf = (style: TextStyle, index: number): number => (style.wave ? Math.round(Math.sin((style.time ?? 0) * 6 - index * 0.7) * style.wave) : 0);
+
+/** Every empty pixel that touches a letter, once each, so that a thin rim can be see-through. */
+function drawRim(s: Surface, text: string, x: number, y: number, style: TextStyle): void {
+    let cx = x;
+    let index = 0;
+
+    for (const ch of text) {
+        const rows = glyph(ch);
+        const w = rows[0].length;
+        const on = (r: number, c: number): boolean => r >= 0 && c >= 0 && r < rows.length && c < w && rows[r][c] === '#';
+        const lift = liftOf(style, index);
+
+        for (let r = -1; r <= rows.length; r++) {
+            // The column between two letters belongs to the one on its left.
+            for (let c = index ? 0 : -1; c <= w; c++) {
+                if (on(r, c) || !(on(r - 1, c) || on(r + 1, c) || on(r, c - 1) || on(r, c + 1) || on(r - 1, c - 1))) continue;
+                s.px(cx + c, y + r - lift, style.outline as number, 0.85);
+            }
+        }
+        cx += w + 1;
+        index++;
+    }
+}
+
 export function drawText(s: Surface, text: string, x: number, y: number, rgb: number, style: TextStyle = {}): void {
     const scale = style.scale ?? 1;
     const width = textWidth(text, scale);
@@ -103,9 +130,11 @@ export function drawText(s: Surface, text: string, x: number, y: number, rgb: nu
     const alpha = style.alpha ?? 1;
     let index = 0;
 
+    if (style.outline !== undefined && style.outline !== null) drawRim(s, text, cx, Math.round(y), style);
+
     for (const ch of text) {
         const rows = glyph(ch);
-        const lift = style.wave ? Math.round(Math.sin((style.time ?? 0) * 6 - index * 0.7) * style.wave) : 0;
+        const lift = liftOf(style, index);
 
         for (let r = 0; r < rows.length; r++) {
             for (let c = 0; c < rows[r].length; c++) {
