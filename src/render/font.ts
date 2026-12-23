@@ -115,7 +115,7 @@ function drawRim(s: Surface, text: string, x: number, y: number, style: TextStyl
             // The column between two letters belongs to the one on its left.
             for (let c = index ? 0 : -1; c <= w; c++) {
                 if (on(r, c) || !(on(r - 1, c) || on(r + 1, c) || on(r, c - 1) || on(r, c + 1) || on(r - 1, c - 1))) continue;
-                s.px(cx + c, y + r - lift, style.outline as number, 0.85);
+                s.px(cx + c, y + r - lift, style.outline as number, 0.85 * (style.alpha ?? 1));
             }
         }
         cx += w + 1;

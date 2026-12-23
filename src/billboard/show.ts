@@ -12,10 +12,12 @@ const DEAD = 0.72;
 const HAPPY = 1.7;
 /** One world melts into the next. */
 const MELT = 0.5;
-/** How long a remark stays, and how high it hangs: over the signs, or right over him where there is no room. */
+/** How long a remark stays, and how high it hangs: over the signs. */
 const WORD = 1.5;
 const WORD_Y = 47;
-const WORD_Y_NARROW = 99;
+/** On a narrow view the page's own words fill the left side: a remark goes beside its button. */
+const WORD_Y_NARROW = 88;
+const WORD_LEFT_NARROW = 0.4;
 
 /** The part of the picture that is on the page, in its own pixels. */
 export interface View {
@@ -170,15 +172,21 @@ export class Show {
         if (!w || w.t > WORD) return;
 
         const narrow = view.w < NARROW;
-        const scale = narrow && textWidth(w.text, 2) > view.w - 12 ? 1 : 2;
-        const half = textWidth(w.text, scale) / 2 + 8;
-        const x = Math.max(view.x + half, Math.min(view.x + view.w - half, w.x));
+        const edge = narrow ? 3 : 8;
+        const left = view.x + (narrow ? Math.round(view.w * WORD_LEFT_NARROW) : 0);
+        const right = view.x + view.w;
+        const scale = narrow && textWidth(w.text, 2) > right - left - edge * 2 ? 1 : 2;
+        const half = textWidth(w.text, scale) / 2 + edge;
+        const x = Math.min(right - half, Math.max(left + half, w.x));
+        const y = narrow ? WORD_Y_NARROW + (2 - scale) * 3 : Math.max(view.y + 12, WORD_Y);
         const rise = Math.min(1, w.t / 0.14) * 5;
 
-        drawText(s, w.text, x, Math.round(Math.max(view.y + 12, narrow ? WORD_Y_NARROW : WORD_Y) + 5 - rise), INK.text, {
+        drawText(s, w.text, x, Math.round(y + 5 - rise), INK.text, {
             align: 'center',
             scale,
             shadow: INK.shadow,
+            // Small letters may land on snow.
+            outline: scale === 1 ? INK.shadow : null,
             alpha: Math.min(1, (WORD - w.t) / 0.3),
         });
     }
