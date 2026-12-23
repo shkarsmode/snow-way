@@ -16,7 +16,7 @@ const MELT = 0.5;
 const WORD = 1.5;
 const WORD_Y = 47;
 /** On a narrow view the page's own words fill the left side: a remark goes beside its button. */
-const WORD_Y_NARROW = 88;
+const WORD_Y_NARROW = 84;
 const WORD_LEFT_NARROW = 0.4;
 
 /** The part of the picture that is on the page, in its own pixels. */
